@@ -1,0 +1,187 @@
+//! Prover-only packed chi reductions. The first two sumcheck variables
+//! index blocks, not wires. All memory indices depend on public dimensions.
+use crate::mul;
+type Row = [u64; 25];
+const ZERO: Row = [0; 25];
+
+#[inline]
+fn add(out: &mut [u128; 3], [p, t, r]: [u128; 3], w: &[u128]) {
+    // Evaluate the quadratic at 0, 1 and infinity before multiplying by W.
+    let q = p ^ t ^ r;
+    let dw = w[0] ^ w[1];
+    out[0] ^= mul(w[0], p);
+    out[1] ^= mul(dw, p) ^ mul(w[0], q);
+    out[2] ^= mul(dw, q) ^ mul(w[0], r);
+}
+
+struct Dot {
+    // Eight public GF128 weights per group, split into 64-bit halves.
+    wires: Vec<[[u64; 8]; 2]>,
+}
+
+impl Dot {
+    fn new(wire: &[u128]) -> Self {
+        let wires = wire[..1600]
+            .chunks_exact(8)
+            .map(|s| {
+                [
+                    std::array::from_fn(|i| s[i] as u64),
+                    std::array::from_fn(|i| (s[i] >> 64) as u64),
+                ]
+            })
+            .collect();
+        Self { wires }
+    }
+
+    fn apply<const N: usize>(&self, rows: &[Row; N]) -> [u128; N] {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq") {
+            // SAFETY: both features checked. Each half is exactly 64 bytes.
+            return unsafe { self.vector(rows) };
+        }
+        self.scalar(rows)
+    }
+
+    fn scalar<const N: usize>(&self, rows: &[Row; N]) -> [u128; N] {
+        std::array::from_fn(|k| {
+            let mut t = 0;
+            for (j, w) in self.wires.iter().enumerate() {
+                let bits = rows[k][j / 8] >> (8 * (j % 8));
+                for i in 0..8 {
+                    let f = w[0][i] as u128 | ((w[1][i] as u128) << 64);
+                    t ^= f & 0u128.wrapping_sub(((bits >> i) & 1) as u128);
+                }
+            }
+            t
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    unsafe fn vector<const N: usize>(&self, rows: &[Row; N]) -> [u128; N] {
+        use std::arch::x86_64::*;
+        let mut sum = [[_mm512_setzero_si512(); 2]; N];
+        for (j, w) in self.wires.iter().enumerate() {
+            // SAFETY: full-width, unaligned loads of public weights.
+            let lo = unsafe { _mm512_loadu_si512(w[0].as_ptr().cast()) };
+            let hi = unsafe { _mm512_loadu_si512(w[1].as_ptr().cast()) };
+            for k in 0..N {
+                let bits = (rows[k][j / 8] >> (8 * (j % 8))) as u8;
+                // The bits select register lanes only. 0x78 computes a ^ (b & c).
+                let m = _mm512_movm_epi64(bits);
+                sum[k][0] = _mm512_ternarylogic_epi64::<0x78>(sum[k][0], m, lo);
+                sum[k][1] = _mm512_ternarylogic_epi64::<0x78>(sum[k][1], m, hi);
+            }
+        }
+        let mut out = [0; N];
+        for k in 0..N {
+            for h in 0..2 {
+                // SAFETY: vectors and arrays have identical size and all bits are valid.
+                let words: [u64; 8] = unsafe { std::mem::transmute(sum[k][h]) };
+                out[k] ^= (words.into_iter().fold(0, |v, w| v ^ w) as u128) << (64 * h);
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn terms<const LINEAR: bool>(a: &Row, b: &Row) -> [Row; 3] {
+    let mut t = [ZERO; 3];
+    for y in (0..25).step_by(5) {
+        for x in 0..5 {
+            let i = y + x;
+            let k = y + (x + 1) % 5;
+            let l = y + (x + 2) % 5;
+            t[0][i] = a[k] & a[l];
+            t[1][i] = b[k] & b[l];
+            if LINEAR {
+                t[0][i] ^= a[i] ^ a[l];
+                t[1][i] ^= b[i] ^ b[l];
+            }
+            t[2][i] = (a[k] ^ b[k]) & (a[l] ^ b[l]);
+        }
+    }
+    t
+}
+
+pub(super) fn first(
+    a: &[Row],
+    block: &[u128],
+    wire: &[u128],
+    values: &mut Vec<[u128; 3]>,
+) -> [u128; 3] {
+    let dot = Dot::new(wire);
+    let mut out = [0; 3];
+    for (j, pair) in a.chunks(2).enumerate() {
+        let t = terms::<true>(&pair[0], pair.get(1).unwrap_or(&ZERO));
+        let qs = dot.apply(&t);
+        values.push(qs);
+        add(&mut out, qs, &block[2 * j..]);
+    }
+    out
+}
+
+pub(super) fn second(
+    a: &[Row],
+    block: &[u128],
+    wire: &[u128],
+    x: u128,
+    values: &mut Vec<[u128; 3]>,
+) -> [u128; 3] {
+    let dot = Dot::new(wire);
+    let mut out = [0; 3];
+    for (j, four) in a.chunks(4).enumerate() {
+        let u = &four[0];
+        let v = four.get(1).unwrap_or(&ZERO);
+        let s = four.get(2).unwrap_or(&ZERO);
+        let t = four.get(3).unwrap_or(&ZERO);
+        // Only the leading coefficient of the new quadratic is missing.
+        let du = std::array::from_fn(|i| u[i] ^ s[i]);
+        let dv = std::array::from_fn(|i| v[i] ^ t[i]);
+        let inf = dot.apply(&terms::<false>(&du, &dv));
+        let val = super::dense::interpolate_pair(values, j, x, super::dense::evaluate(inf, x));
+        values[j] = val;
+        add(&mut out, val, &block[2 * j..]);
+    }
+    values.truncate(a.len().div_ceil(4));
+    out
+}
+
+#[test]
+fn first_two_block_rounds_match_dense() {
+    let mut seed = 0x49deea5b686fde1eb0398573ec439cbau128;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 43;
+        seed
+    };
+    let rows: Vec<Row> = (0..226)
+        .map(|_| std::array::from_fn(|_| next() as u64))
+        .collect();
+    let weights: Vec<_> = (0..256).map(|_| next()).collect();
+    let wire: Vec<_> = (0..2048).map(|_| next()).collect();
+    for n in [1, 2, 3, 4, 5, 151, 226] {
+        let a = &rows[..n];
+        let mut values = Vec::new();
+        let mut wide: Vec<_> = a
+            .iter()
+            .flat_map(|row| (0..1600).map(move |i| ((row[i / 64] >> (i % 64)) & 1) as u128))
+            .collect();
+        assert_eq!(
+            first(a, &weights, &wire, &mut values),
+            super::dense::cubic(&wide, &weights, &wire)
+        );
+        let x = next();
+        let w: Vec<_> = weights
+            .chunks_exact(2)
+            .map(|v| v[0] ^ mul(x, v[0] ^ v[1]))
+            .collect();
+        super::dense::fold(&mut wide, x);
+        assert_eq!(
+            second(a, &w, &wire, x, &mut values),
+            super::dense::cubic(&wide, &w, &wire)
+        );
+    }
+}
