@@ -1,1 +1,83 @@
-``powershell -ExecutionPolicy Bypass -File scripts/bench_median.ps1``
+# Beasley
+
+Beasley is a Rust research implementation of a lattice-based verifiable oblivious pseudorandom function (VOPRF). The client blinds a 16-byte input and obtains a 16-byte token. The client proves the SHAKE256 computation and the blinding equations. The server proves the response equations against its public key. Each party uses a single binary Longfellow opening with Quotient-free Ring Switching (QFRS).
+
+**Research use only.** Both proofs use masking. The combined protocol still lacks a joint zero-knowledge proof, a full extraction argument and a Fiat–Shamir security analysis. Use synthetic inputs and disposable keys.
+
+[Protocol and file formats](PROTOCOL.md) · [Code guide](DEVELOPMENT.md) · [Measurements](BENCHMARK.md)
+
+## Run a complete exchange
+
+Run these commands at the repository root on Linux x86-64. The tested environment has Rust 1.95 (including Cargo), Git, Bash, GNU coreutils, Python 3.10+, a C compiler and OpenSSL development files with libcrypto. A clean build needs access to GitHub and crates.io.
+
+```bash
+bash run.sh demo
+bash run.sh --mds demo --merged
+```
+
+The launcher builds a release binary and runs both parties in private temporary directories on one machine. A successful demo prints `PASS: independent public verification and Finalize == Eval`. It removes the example keys and messages on exit. [Run the roles separately](PROTOCOL.md#split-mode) to inspect the packets.
+
+### Choose a mapping and schedule
+
+| Command | Message map | Exchanges |
+|---|---|---|
+| `bash run.sh demo` | SHAKE96 | One offline and one online |
+| `bash run.sh demo --merged` | SHAKE96 | One online |
+| `bash run.sh --mds demo` | SHAKE256 + Cauchy MDS | One offline and one online |
+| `bash run.sh --mds demo --merged` | SHAKE256 + Cauchy MDS | One online |
+
+Use **split** when the parties can prepare single-use slots before the input arrives. Use **merged** to run on demand without offline files. The schedules share a replay ledger per key and mapping, and use distinct transcript domains.
+
+Put `--mds` **before** the command to change the message map. Changing maps generally changes tokens for the same key and input. Always use the same mapping on the client, server and verifier. The default remains SHAKE96. Put `--merged` **after** the command to change only the schedule.
+
+## Build and test
+
+```bash
+bash run.sh build
+bash run.sh test
+bash run.sh --mds test
+```
+
+The launcher fetches [Longfellow v2 at fde2947a](https://github.com/longfellow-zk/longfellow-zk/tree/fde2947ad7d3b9a7ea603711da63739faf26ae21) into `upstream/`, applies [the checked-in patch](longfellow.patch) and checks its contents on each build. Start with the launcher so the patched library exists when Cargo reads the manifest. Each mapping has its own target directory. Rebuild on each machine because the default flags select native instructions.
+
+```bash
+build/target-shake96/release/beasley-qfrs --help
+build/target-mds/release/beasley-qfrs --help  # after building with --mds
+```
+
+Each test command covers both schedules. It exercises the arithmetic and message map, public verification, malformed and corrupted packets, cross-schedule rejection, slot reuse, concurrent replay and independent reblinding.
+
+## Reproduce the single-core measurements
+
+Choose an allowed logical CPU with `taskset -pc $$`. Replace 20 below if needed. Run each group sequentially and use a new output directory. The controller and every Rust process verify a single-CPU affinity mask.
+
+```bash
+cpu=20
+for map in shake96 mds; do
+    mapping=()
+    if [[ $map == mds ]]; then mapping=(--mds); fi
+    for process in cold resident; do
+        mode=()
+        if [[ $process == cold ]]; then mode=(--cold); fi
+        for schedule in split merged; do
+            flow=()
+            if [[ $schedule == merged ]]; then flow=(--merged); fi
+            bash run.sh "${mapping[@]}" bench "${mode[@]}" "${flow[@]}" \
+                --cpu "$cpu" --warmup 3 --samples 30 \
+                --out "runs/$schedule-$map-$process"
+        done
+    done
+done
+```
+
+Cold measurements start a process for each command and include local file loads, checks and writes. Resident measurements start a fresh worker for each party in each trial. Both exclude network delay. The [benchmark report](BENCHMARK.md) separates online cost, full-slot cost and first use, with packet sizes for PCS, other proof messages and payload.
+
+A completed run contains `PASS`, `samples.csv`, `summary.csv` and `environment.json`. The last file records source and executable hashes. Generated files stay under `runs/` and `build/`. The [published data](benchmark/) contain no inputs, keys, proofs or machine login names.
+
+## Where to start reading
+
+1. Follow [the demo](scripts/demo.sh) and [the CLI dispatcher](src/main.rs) to see which party creates each file.
+2. Read [the split protocol](src/voprf.rs) and [the merged protocol](src/merged.rs). Both call the [same proof frontend](src/mod.rs).
+3. Use [the code guide](DEVELOPMENT.md) for layout invariants, optimization details, tests and change checklists.
+
+The current implementation runs from the root. Previous versions remain available through Git history. Existing scripts can keep the executable name `beasley-qfrs`.

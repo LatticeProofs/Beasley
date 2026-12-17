@@ -1,0 +1,430 @@
+diff --git a/rust/src/lib.rs b/rust/src/lib.rs
+index 432de64d3326..8d4b6d837c1d 100644
+--- a/rust/src/lib.rs
++++ b/rust/src/lib.rs
+@@ -138,3 +138,4 @@ pub mod mdoc {
+         pub mod testcases;
+     }
+ }
++pub use runtime::v2::zk::qfrs::{self,mul,random,xof};
+diff --git a/rust/src/runtime/algebra.rs b/rust/src/runtime/algebra.rs
+index 443b7fc8306b..74ad066e464d 100644
+--- a/rust/src/runtime/algebra.rs
++++ b/rust/src/runtime/algebra.rs
+@@ -32,7 +32,6 @@ pub mod range_interpolation;
+ pub mod rfft;
+ pub mod secp256r1;
+ 
+-#[cfg(test)]
+ pub(crate) use field::batch_inverse;
+ pub use field::{
+     RuntimeBinaryField, RuntimeField, RuntimeSerializableField, SupportsFFT,
+diff --git a/rust/src/runtime/algebra/packing.rs b/rust/src/runtime/algebra/packing.rs
+index 041843200852..83782816d5ed 100644
+--- a/rust/src/runtime/algebra/packing.rs
++++ b/rust/src/runtime/algebra/packing.rs
+@@ -62,6 +62,20 @@ pub trait PackingExtension {
+     where Self: Sized {
+         None
+     }
++    /// Optional contractions of native_coefficients. The extension is a
++    /// trusted arithmetic adapter. Returning None selects the ordinary path.
++    fn native_projection(
++        &self,
++        _rows: &[AmbientElement<Self>],
++        _vector: &[AmbientElement<Self>],
++        _dual: &[AmbientElement<Self>],
++        _transpose: bool,
++    ) -> Option<Vec<AmbientElement<Self>>>
++    where
++        Self: Sized,
++    {
++        None
++    }
+     fn native_coefficients(
+         &self,
+         _: &Self::Ambient,
+@@ -330,6 +344,20 @@ impl<X: PackingExtension> PackingParameters<X> {
+         }
+         Ok(result)
+     }
++    pub(crate) fn native_projection(
++        &self,
++        rows: &[AmbientElement<X>],
++        vector: &[AmbientElement<X>],
++        transpose: bool,
++    ) -> Option<Vec<AmbientElement<X>>> {
++        if self.inverse.is_some() {
++            return None;
++        }
++        let n = rows.len().div_ceil(self.degree());
++        assert_eq!(vector.len(), if transpose { n } else { self.degree() });
++        self.extension.native_projection(rows, vector, &self.dual, transpose)
++            .inspect(|v| assert_eq!(v.len(), if transpose { self.degree() } else { n }))
++    }
+     pub fn native_coefficients(&self, row: &[AmbientElement<X>]) -> Option<Vec<AmbientElement<X>>> {
+         if self.inverse.is_none() {
+             self.extension
+@@ -384,7 +412,10 @@ fn invert_matrix<F: AlgebraicField>(
+             f.mul(&mut inverse[j][k], &scale);
+         }
+         for i in 0..m {
+-            if i == j {
++            // Only public basis data enter this elimination. A zero
++            // multiplier leaves both matrices unchanged. In particular, the
++            // native GF(2) polynomial basis gives the identity matrix.
++            if i == j || f.is_zero(&a[i][j]) {
+                 continue;
+             }
+             let factor = a[i][j].clone();
+diff --git a/rust/src/runtime/v2/dual_packing/generic.rs b/rust/src/runtime/v2/dual_packing/generic.rs
+index 3253f01be844..dae1f29078f3 100644
+--- a/rust/src/runtime/v2/dual_packing/generic.rs
++++ b/rust/src/runtime/v2/dual_packing/generic.rs
+@@ -198,16 +198,18 @@ pub(super) fn reconstruct_validated<X: PackingExtension>(
+     };
+     let f = p.field();
+     let gamma = delta.iter().map(|d| p.frobenius(d)).collect::<Vec<_>>();
+-    let words = c
+-        .weights
+-        .chunks(p.degree())
+-        .map(|row| {
+-            let mut w = f.zero();
+-            for (g, d) in gamma.iter().zip(coefficients(p, row)) {
+-                f.add(&mut w, &f.mulf(g, &d));
+-            }
+-            w
+-        })
+-        .collect();
++    let words = p.native_projection(&c.weights, &gamma, false).unwrap_or_else(|| {
++        c
++            .weights
++            .chunks(p.degree())
++            .map(|row| {
++                let mut w = f.zero();
++                for (g, d) in gamma.iter().zip(coefficients(p, row)) {
++                    f.add(&mut w, &f.mulf(g, &d));
++                }
++                w
++            })
++            .collect()
++    });
+     Ok(field_equations(p, c, u, a, delta, &gamma, words).into())
+ }
+diff --git a/rust/src/runtime/v2/dual_packing/prover.rs b/rust/src/runtime/v2/dual_packing/prover.rs
+index cfd4a1cd2e4a..25381dbb30ae 100644
+--- a/rust/src/runtime/v2/dual_packing/prover.rs
++++ b/rust/src/runtime/v2/dual_packing/prover.rs
+@@ -104,12 +104,15 @@ where
+         let v = f.mulf(&p.basis()[k], &t[k]);
+         f.add(&mut t[0], &v);
+     }
+-    let mut b = vec![f.zero(); m];
+-    for (row, word) in c.weights.chunks(m).zip(words) {
+-        for (component, d) in b.iter_mut().zip(coefficients(p, row)) {
+-            f.add(component, &f.mulf(&d, word));
++    let b = p.native_projection(&c.weights, words, true).unwrap_or_else(|| {
++        let mut b = vec![f.zero(); m];
++        for (row, word) in c.weights.chunks(m).zip(words) {
++            for (component, d) in b.iter_mut().zip(coefficients(p, row)) {
++                f.add(component, &f.mulf(&d, word));
++            }
+         }
+-    }
++        b
++    });
+     // U_k = B_k - alpha_k*target + sigma(t_k)-t_k.
+     // Frobenius differences have zero trace, and an honest input claim makes
+     // the first two terms' traces cancel coordinate by coordinate.
+diff --git a/rust/src/runtime/v2/polygero/verifier.rs b/rust/src/runtime/v2/polygero/verifier.rs
+index c47e61e3340a..346eddfbafb1 100644
+--- a/rust/src/runtime/v2/polygero/verifier.rs
++++ b/rust/src/runtime/v2/polygero/verifier.rs
+@@ -97,6 +97,20 @@ impl<L: VerifierParticipants> JointPolygeroVerifier<L> {
+         p.participants.validate_statements(&statements)?;
+         let weights = p.weights_for(&statements, &mut t.transcript());
+         let indices = p.queries(&proof.bodies, &mut t.transcript());
++        self.authenticate_columns(p, proof, &indices)?;
++        // The one opening authenticates every field's column values. Each field
++        // still needs its own low-degree and affine-equation checks.
++        p.participants
++            .check(&proof.bodies, &statements, &weights, &indices)?;
++        Ok(())
++    }
++
++    fn authenticate_columns(
++        &self,
++        p: &JointPolygeroParam<L>,
++        proof: &JointPolygeroProof<L::Bodies>,
++        indices: &[usize],
++    ) -> Result<(), PolygeroError> {
+         let leaves: Vec<_> = indices
+             .iter()
+             .enumerate()
+@@ -118,12 +132,7 @@ impl<L: VerifierParticipants> JointPolygeroVerifier<L> {
+             &proof.opening.path,
+             &leaves,
+         )
+-        .map_err(|e| PolygeroError(e.to_string()))?;
+-        // The one opening authenticates every field's column values. Each field
+-        // still needs its own low-degree and affine-equation checks.
+-        p.participants
+-            .check(&proof.bodies, &statements, &weights, &indices)?;
+-        Ok(())
++        .map_err(|e| PolygeroError(e.to_string()))
+     }
+ }
+ fn verify_primary_response<F: RuntimeField, D: EvaluationDomain<F>>(
+@@ -132,11 +141,12 @@ fn verify_primary_response<F: RuntimeField, D: EvaluationDomain<F>>(
+     indices: &[usize],
+     batching_samples: &[Vec<F::E>],
+     opened: &[F::E],
++    recover_fstar: Option<&mut [F::E]>,
+     domain: &D,
+     f: &F,
+ ) -> Result<(), PolygeroError> {
+     let g = param.geom;
+-    let mut expected = opened_row(param, opened, param.fstar_row()).to_vec();
++    let mut expected = vec![f.zero(); indices.len()];
+     let encoder = domain.make_range(param.oracle_prefix(g.s + 1), param.oracle_range());
+     for row in param.batched_rows() {
+         let extended = encoder.apply(&batching_samples[row]);
+@@ -145,10 +155,20 @@ fn verify_primary_response<F: RuntimeField, D: EvaluationDomain<F>>(
+         blas::vaxpy(&mut expected, &coefficients, w, f);
+     }
+     let h = interpolate_range(g.k, response, param.oracle_range(), domain);
+-    ensure(
+-        blas::gather(indices, &h) == expected,
+-        "Polygero primary response check failed",
+-    )
++    let actual = blas::gather(indices, &h);
++    let fstar: &[F::E] = match recover_fstar {
++        None => opened_row(param, opened, param.fstar_row()),
++        Some(row) => {
++            for j in 0..indices.len() {
++                row[j] = f.subf(&actual[j], &expected[j]);
++            }
++            row
++        }
++    };
++    for (value, mask) in expected.iter_mut().zip(fstar) {
++        f.add(value, mask);
++    }
++    ensure(actual == expected, "Polygero primary response check failed")
+ }
+ 
+ fn verify_arithmetic<F: RuntimeField, D: EvaluationDomain<F>>(
+@@ -158,6 +178,7 @@ fn verify_arithmetic<F: RuntimeField, D: EvaluationDomain<F>>(
+     rows: &[Vec<F::E>],
+     opened: &[F::E],
+     tau: &F::E,
++    recover_u: Option<&mut [F::E]>,
+     domain: &D,
+     f: &F,
+ ) -> Result<(), PolygeroError> {
+@@ -172,11 +193,25 @@ fn verify_arithmetic<F: RuntimeField, D: EvaluationDomain<F>>(
+     let actual = blas::gather(indices, &z[g.k..]);
+     let mut expected = constraint_sum(param, rows, indices, opened, domain, f);
+     let vanishing = blas::gather(indices, &super::polynomials::vanishing(&g, domain, f));
+-    let u = opened_row(param, opened, param.u_row());
+-    blas::vaxpy(&mut expected, &vanishing, u, f);
+     let selector = blas::gather(indices, &super::polynomials::selector(&g, domain, f));
+     let m = opened_row(param, opened, param.m_row());
+     blas::vaxpy(&mut expected, &selector, m, f);
++    let u: &[F::E] = match recover_u {
++        None => opened_row(param, opened, param.u_row()),
++        Some(row) => {
++            // Every queried oracle point is disjoint from V's k logical roots.
++            ensure(
++                vanishing.iter().all(|v| !f.is_zero(v)),
++                "Polygero vanishing polynomial is zero on an oracle point",
++            )?;
++            let inverse = crate::runtime::algebra::batch_inverse(&vanishing, f);
++            for j in 0..indices.len() {
++                row[j] = f.mulf(&f.subf(&actual[j], &expected[j]), &inverse[j]);
++            }
++            row
++        }
++    };
++    blas::vaxpy(&mut expected, &vanishing, u, f);
+     ensure(actual == expected, "Polygero arithmetic check failed")
+ }
+ 
+@@ -221,14 +256,79 @@ pub(super) fn check_response<F: RuntimeField, D: EvaluationDomain<F>>(
+         indices,
+         &challenge.batching_samples,
+         &body.rows,
++        None,
+         domain,
+         f,
+     )?;
+     let rows =
+         constraints::batch_constraints(param, &statement.b, &statement.a, &challenge.alpha, f);
+     let tau = blas::dot(&challenge.alpha, &statement.b, f);
+-    verify_arithmetic(param, &body.z, indices, &rows, &body.rows, &tau, domain, f)?;
++    verify_arithmetic(
++        param, &body.z, indices, &rows, &body.rows, &tau, None, domain, f,
++    )?;
+     // Avoid retaining one dense matrix per participant during recursion.
+     drop(rows);
+     Ok(())
+ }
++
++/// A one-field transport may omit u and f* at the opened columns. The
++/// transcript binds H and Z, never the terminal rows, before the queries.
++/// Recover both masks using the ordinary equation checks and authenticate
++/// every reconstructed value under the original commitment.
++impl<'a, F, D> JointPolygeroVerifier<(Participant<'a, F, D>, ())>
++where
++    F: RuntimeField
++        + crate::core::algebra::RegisteredField
++        + crate::runtime::algebra::SupportsSampling,
++    D: EvaluationDomain<F>,
++{
++    pub(crate) fn reduce_compact(
++        self,
++        t: &mut Bound<'_, JointPolygeroParam<(Participant<'a, F, D>, ())>>,
++        statements: (LinearStatement<F::E>, ()),
++        proof: &mut JointPolygeroProof<(FieldProof<F::E>, ())>,
++    ) -> Result<(), PolygeroError> {
++        ensure(
++            self.session == t.session(),
++            "joint verifier session mismatch",
++        )?;
++        let p = t.part();
++        p.participants.validate_bodies(&proof.bodies)?;
++        validate_opening(&proof.opening, p.config.t, p.config.n)?;
++        p.participants.validate_statements(&statements)?;
++        let (weights, ()) = p.weights_for(&statements, &mut t.transcript());
++        let indices = p.queries(&proof.bodies, &mut t.transcript());
++        let field = &p.participants.0;
++        let (param, domain, f) = (&field.param, field.domain, field.f);
++        let body = &mut proof.bodies.0;
++        let statement = &statements.0;
++        let rows =
++            constraints::batch_constraints(param, &statement.b, &statement.a, &weights.alpha, f);
++        let tau = blas::dot(&weights.alpha, &statement.b, f);
++        let mut recovered = vec![f.zero(); p.config.t];
++        verify_arithmetic(
++            param,
++            &body.z,
++            &indices,
++            &rows,
++            &body.rows,
++            &tau,
++            Some(&mut recovered),
++            domain,
++            f,
++        )?;
++        body.rows[..p.config.t].clone_from_slice(&recovered);
++        verify_primary_response(
++            param,
++            &body.h,
++            &indices,
++            &weights.batching_samples,
++            &body.rows,
++            Some(&mut recovered),
++            domain,
++            f,
++        )?;
++        body.rows[param.fstar_row() * p.config.t..].clone_from_slice(&recovered);
++        self.authenticate_columns(p, proof, &indices)
++    }
++}
+diff --git a/rust/src/runtime/v2/witness_selection/verifier.rs b/rust/src/runtime/v2/witness_selection/verifier.rs
+index abd3957ab0ee..25546c5eb722 100644
+--- a/rust/src/runtime/v2/witness_selection/verifier.rs
++++ b/rust/src/runtime/v2/witness_selection/verifier.rs
+@@ -83,3 +83,32 @@ impl<L: VerifierFields> Verifier<L> {
+         Ok(Authenticated { _private: () })
+     }
+ }
++
++/// Attach both fingerprint equations on the original session before
++/// reconstructing and checking the omitted terminal rows.
++impl<'a, F, D> Verifier<(Field<'a, F, D>, ())>
++where
++    F: RuntimeField + RegisteredField + SupportsSampling,
++    D: EvaluationDomain<F>,
++{
++    pub(crate) fn finish_compact(
++        self,
++        t: &mut Bound<'_, Param<(Field<'a, F, D>, ())>>,
++        statements: Statements<(Field<'a, F, D>, ())>,
++        proof: &mut JointPolygeroProof<Bodies<(Field<'a, F, D>, ())>>,
++    ) -> Result<Authenticated, String> {
++        if self.session != t.session() {
++            return Err("witness selection session mismatch".into());
++        }
++        let augmented = t.part().fields.authenticate(
++            statements,
++            self.coefficients,
++            &self.responses,
++            &self.session,
++        )?;
++        self.backend
++            .reduce_compact(&mut t.project(|p| &p.backend), augmented, proof)
++            .map_err(|e| e.to_string())?;
++        Ok(Authenticated { _private: () })
++    }
++}
+diff --git a/rust/src/runtime/v2/zk.rs b/rust/src/runtime/v2/zk.rs
+index 36f3fc04ecd1..0394455fbf9c 100644
+--- a/rust/src/runtime/v2/zk.rs
++++ b/rust/src/runtime/v2/zk.rs
+@@ -86,3 +86,6 @@ cfg_verifier! {
+ 
+ #[cfg(test)]
+ mod tests;
++
++#[path="../../../../../src/mod.rs"]
++pub mod qfrs;
+diff --git a/rust/src/runtime/v2/zk/joint_verifier.rs b/rust/src/runtime/v2/zk/joint_verifier.rs
+index 383cc0199d07..88d757997c67 100644
+--- a/rust/src/runtime/v2/zk/joint_verifier.rs
++++ b/rust/src/runtime/v2/zk/joint_verifier.rs
+@@ -123,3 +123,44 @@ impl<L: Fields> JointVerifier<L> {
+         })
+     }
+ }
++
++/// Complete a one-field proof sent in compact form. The transport supplies
++/// the canonical encoding of the *same* proof after its rows are recovered.
++/// Only the original seal over those full bytes can authorize acceptance.
++impl<'a, F, D> JointVerifier<(witness_selection::Field<'a, F, D>, ())>
++where
++    F: crate::runtime::algebra::RuntimeField
++        + crate::core::algebra::RegisteredField
++        + crate::runtime::algebra::SupportsSampling,
++    D: crate::runtime::algebra::range_interpolation::EvaluationDomain<F>,
++{
++    pub(crate) fn finish_compact<P>(
++        mut self,
++        equations: Statements<(witness_selection::Field<'a, F, D>, ())>,
++        mut proof: P,
++        opening: impl FnOnce(
++            &mut P,
++        ) -> &mut JointPolygeroProof<
++            Bodies<(witness_selection::Field<'a, F, D>, ())>,
++        >,
++        encode: impl FnOnce(&P) -> Result<Vec<u8>, String>,
++        seal: &[u8; 32],
++    ) -> Result<VerifiedProof, String> {
++        let selection = self.selection.finish_compact(
++            &mut self.transcript.bound(&self.param.selection),
++            equations,
++            opening(&mut proof),
++        )?;
++        let mut bytes = encode(&proof)?;
++        bytes.extend_from_slice(seal);
++        let mut tail = &bytes[bytes.len() - seal.len()..];
++        let proof = Unverified::decoded(proof, &bytes, &mut tail).map_err(|e| e.to_string())?;
++        Authenticated {
++            transcript: self.transcript,
++            proof,
++            _selection: selection,
++        }
++        .check_seal()
++        .map_err(String::from)
++    }
++}

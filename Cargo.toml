@@ -1,22 +1,37 @@
 [package]
-name = "OPAQUE"
+name = "beasley-qfrs"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
+publish = false
+
+# The pinned Longfellow crate includes src/mod.rs via longfellow.patch.
+# Compile its production prover and verifier together with our frontend.
+[lib]
+name = "longfellow_zk"
+path = "upstream/rust/src/lib.rs"
+test = false
+doctest = false
+
+[features]
+default = ["prover", "verifier"]
+prover = ["_role"]
+verifier = ["_role"]
+_role = []
+mds = []
 
 [dependencies]
-tfhe-ntt = "0.7.1"
-rayon = "1"
-keccak = "0.1"
-aes = "0.8"
-ctr = "0.9"
+blake3 = "1.8"
+getrandom = "0.3"
+sha2 = { version = "0.10.8", features = ["asm"] }
+sha3 = "0.10"
 
-[profile.dev]
+[profile.release]
+opt-level = 3
+codegen-units = 1
+
+[profile.test]
 opt-level = 2
 
-[lib]
-name = "blmr"
-path = "src/lib.rs"
-
-[[bin]]
-name = "poh_demo"
-path = "src/main.rs"
+# Longfellow also declares cfg flags outside this standalone build.
+[lints.rust]
+unexpected_cfgs = "allow"
