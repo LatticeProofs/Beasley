@@ -31,14 +31,14 @@ SERVER_PENDING = PREQ + PREP + 46_592 // 8 + 32
 # Columns are separate, joint-gkr, aligned. Only m and the data rows are sent.
 CLIENT_ROWS = {
     "shake96": {
-        "original": ((19, 346, 17, 17), (18, 335, 17, 17), (18, 345, 17, 16)),
-        "packed": ((18, 337, 17, 17), (18, 326, 16, 17), (17, 335, 17, 16)),
-        "joint-mask": ((18, 332, 17, 17), (17, 337, 17, 16), (17, 330, 17, 16)),
+        "original": ((19, 306, 18, 19), (18, 296, 17, 19), (18, 303, 18, 18)),
+        "packed": ((18, 298, 17, 19), (18, 301, 18, 18), (17, 295, 17, 18)),
+        "joint-mask": ((18, 293, 17, 19), (17, 296, 17, 18), (17, 290, 17, 18)),
     },
     "mds": {
-        "original": ((15, 319, 16, 15), (14, 307, 16, 15), (14, 300, 15, 15)),
-        "packed": ((15, 309, 16, 15), (14, 297, 15, 15), (13, 306, 15, 14)),
-        "joint-mask": ((14, 303, 15, 15), (14, 291, 15, 15), (13, 300, 15, 14)),
+        "original": ((15, 278, 16, 17), (14, 282, 16, 16), (14, 275, 16, 16)),
+        "packed": ((15, 269, 16, 17), (14, 272, 16, 16), (13, 280, 16, 15)),
+        "joint-mask": ((14, 264, 15, 17), (14, 281, 16, 15), (13, 260, 15, 16)),
     },
 }[os.environ["QFRS_MAP"]][LAYOUT][GKR_INDEX]
 CLIENT_MESSAGES = ((1406, 1235, 1127) if MDS else (1447, 1257, 1141))[GKR_INDEX]
@@ -150,12 +150,12 @@ def mutations(packet, *, client, merged):
         payload = [("v", 0), ("u", PREP)] if merged else [("u", 0)]
         coefficients = list(payload)
         depth, carry = 17, 18
-        rows_base, k_tuned, s_tuned, rows_tuned = 5, 194, 12, 8
+        rows_base, k_tuned, s_tuned, rows_tuned = 5, 169, 12, 9
 
     # src/wire.rs transmits Z on t..2k, then m and the data rows.
     check(packet[start:start + 8] == b"BQFRS002", "unknown proof header")
     if TUNED:
-        k, s, t, data_rows = k_tuned, s_tuned, 60, rows_tuned
+        k, s, t, data_rows = k_tuned, s_tuned, 50, rows_tuned
     else:
         k, s, t, data_rows = 349, 12, 84, rows_base
     front = start + 8 + 32 + 2 * 16
