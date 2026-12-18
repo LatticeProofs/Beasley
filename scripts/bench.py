@@ -48,7 +48,7 @@ MAGIC = b"BQFRS002"
 RING_BYTES = 512 * 8
 FIELD_BYTES = 16
 DIGEST_BYTES = 32
-QUERIES = 60 if TUNED else 84
+QUERIES = 50 if TUNED else 84
 CX_BYTES = 5 * RING_BYTES
 CR_BYTES = (25 if LAYOUT == "original" else 6) * RING_BYTES
 DX_BYTES = 16 if JOINT else 6 * RING_BYTES
@@ -62,14 +62,14 @@ SERVER_PENDING = PREQ_BYTES + PREP_BYTES + 46_592 // 8 + DIGEST_BYTES
 # row count from the witness independently of the static regression vectors.
 TUNED_CLIENT = {
     "shake96": {
-        "original": ((346, 17, 7067), (335, 17, 6845), (345, 17, 7047)),
-        "packed": ((337, 17, 6885), (326, 16, 6623), (335, 17, 6845)),
-        "joint-mask": ((332, 17, 6784), (337, 17, 6885), (330, 17, 6744)),
+        "original": ((306, 18, 11647), (296, 17, 11205), (303, 18, 11537)),
+        "packed": ((298, 17, 11279), (301, 18, 11463), (295, 17, 11169)),
+        "joint-mask": ((293, 17, 11095), (296, 17, 11205), (290, 17, 10985)),
     },
     "mds": {
-        "original": ((319, 16, 6481), (307, 16, 6239), (300, 15, 6057)),
-        "packed": ((309, 16, 6280), (297, 15, 5997), (306, 15, 6179)),
-        "joint-mask": ((303, 15, 6118), (291, 15, 5876), (300, 15, 6057)),
+        "original": ((278, 16, 10469), (282, 16, 10617), (275, 16, 10359)),
+        "packed": ((269, 16, 10138), (272, 16, 10248), (280, 16, 10543)),
+        "joint-mask": ((264, 15, 9880), (281, 16, 10580), (260, 15, 9733)),
     },
 }
 
@@ -119,7 +119,7 @@ def geometry(role, mapping):
     elif role == 2:
         bits, pads, messages = 72_192 + 36, 374, 358
         if TUNED:
-            k, s, n = 194, 12, 3794
+            k, s, n = 169, 12, 6159
     else:
         raise ValueError(f"unknown proof role {role}")
     # 129 trace-zero packing cells, two fingerprint masks, three PCS rows.
