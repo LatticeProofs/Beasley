@@ -83,10 +83,10 @@ impl Role {
             };
         }
         // See scripts/check_profiles.py. Each triple passes the upstream
-        // rank, opening and second-moment inequalities for 60 queries.
+        // rank, opening and second-moment inequalities for 50 queries.
         // Rows: original, packed, joint-mask. Columns: separate, joint, aligned.
         let (k, s, n) = if self == Self::Server {
-            (194, 12, 3794)
+            (169, 12, 6159)
         } else {
             let layout =
                 usize::from(cfg!(feature = "packed")) + usize::from(cfg!(feature = "joint-mask"));
@@ -94,20 +94,20 @@ impl Role {
                 usize::from(cfg!(feature = "joint-gkr")) + usize::from(cfg!(feature = "aligned"));
             let profiles = if cfg!(feature = "mds") {
                 [
-                    [(319, 16, 6481), (307, 16, 6239), (300, 15, 6057)],
-                    [(309, 16, 6280), (297, 15, 5997), (306, 15, 6179)],
-                    [(303, 15, 6118), (291, 15, 5876), (300, 15, 6057)],
+                    [(278, 16, 10469), (282, 16, 10617), (275, 16, 10359)],
+                    [(269, 16, 10138), (272, 16, 10248), (280, 16, 10543)],
+                    [(264, 15, 9880), (281, 16, 10580), (260, 15, 9733)],
                 ]
             } else {
                 [
-                    [(346, 17, 7067), (335, 17, 6845), (345, 17, 7047)],
-                    [(337, 17, 6885), (326, 16, 6623), (335, 17, 6845)],
-                    [(332, 17, 6784), (337, 17, 6885), (330, 17, 6744)],
+                    [(306, 18, 11647), (296, 17, 11205), (303, 18, 11537)],
+                    [(298, 17, 11279), (301, 18, 11463), (295, 17, 11169)],
+                    [(293, 17, 11095), (296, 17, 11205), (290, 17, 10985)],
                 ]
             };
             profiles[layout][gkr]
         };
-        PolygeroConfig { k, s, n, t: 60 }
+        PolygeroConfig { k, s, n, t: 50 }
     }
 }
 
