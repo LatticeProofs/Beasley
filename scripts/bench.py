@@ -31,23 +31,105 @@ ROLES = {
     "finalize": "client",
 }
 ONLINE_STAGES = ("request", "blind-eval", "finalize")
-PUBLIC_READ_BYTES = {
-    "request": 3_547_232,
-    "blind-eval": 4_776_064,
-    "finalize": 1_433_664,
-}
-
-# Independent accounting for src/wire.rs. The tuples give transmitted rows
-# (two rows are reconstructed) and frontend elements including the carry.
+# Reconstruct the wire independently from the Rust encoder. These settings
+# are exported by run.sh. Keep the original transport as the default.
+LAYOUT = os.environ.get("QFRS_LAYOUT", "original")
+if LAYOUT not in ("original", "packed", "joint-mask"):
+    raise ValueError(f"unknown layout {LAYOUT!r}")
+if os.environ.get("QFRS_TUNED", "0") not in ("0", "1"):
+    raise ValueError("QFRS_TUNED must be 0 or 1")
+TUNED = os.environ.get("QFRS_TUNED", "0") == "1"
+GKR = os.environ.get("QFRS_GKR", "separate")
+GKR_MODES = ("separate", "joint-gkr", "aligned")
+if GKR not in GKR_MODES:
+    raise ValueError(f"unknown GKR format {GKR!r}")
+JOINT = LAYOUT == "joint-mask"
 MAGIC = b"BQFRS002"
 RING_BYTES = 512 * 8
 FIELD_BYTES = 16
 DIGEST_BYTES = 32
-K, S, QUERIES = 349, 12, 84
-CLIENT_LAYOUT = {"shake96": (20, 1447), "mds": (16, 1406)}
-SERVER_LAYOUT = (6, 358)
-PREQ_BYTES = 31 * RING_BYTES - 1024
+QUERIES = 60 if TUNED else 84
+CX_BYTES = 5 * RING_BYTES
+CR_BYTES = (25 if LAYOUT == "original" else 6) * RING_BYTES
+DX_BYTES = 16 if JOINT else 6 * RING_BYTES
+INPUT_BYTES = 16 if JOINT else 128 * 8
+PREQ_BYTES = CR_BYTES + DX_BYTES - INPUT_BYTES
 PREP_BYTES = 10 * RING_BYTES
+SUFFIX_BITS = {"original": 52_224, "packed": 32_768, "joint-mask": 21_504}[LAYOUT]
+CLIENT_PENDING = CR_BYTES + CX_BYTES + DX_BYTES + SUFFIX_BITS // 8 + DIGEST_BYTES
+SERVER_PENDING = PREQ_BYTES + PREP_BYTES + 46_592 // 8 + DIGEST_BYTES
+# (k, s, n) by mapping and layout. Columns follow GKR_MODES. Derive the
+# row count from the witness independently of the static regression vectors.
+TUNED_CLIENT = {
+    "shake96": {
+        "original": ((346, 17, 7067), (335, 17, 6845), (345, 17, 7047)),
+        "packed": ((337, 17, 6885), (326, 16, 6623), (335, 17, 6845)),
+        "joint-mask": ((332, 17, 6784), (337, 17, 6885), (330, 17, 6744)),
+    },
+    "mds": {
+        "original": ((319, 16, 6481), (307, 16, 6239), (300, 15, 6057)),
+        "packed": ((309, 16, 6280), (297, 15, 5997), (306, 15, 6179)),
+        "joint-mask": ((303, 15, 6118), (291, 15, 5876), (300, 15, 6057)),
+    },
+}
+
+
+def segment(rows, cols):
+    return DIGEST_BYTES + rows * cols * RING_BYTES
+
+
+# Cold split workers read only the public matrix segments used in that stage.
+CK1 = 0 if JOINT else segment(6, 11)
+CK3 = segment(25, 30) if LAYOUT == "original" else segment(6, 11)
+CK2 = segment(15, 20)
+VR = segment(5, 10)
+PUBLIC_READ_BYTES = {
+    "request": CK1 + CK3 + VR,
+    "blind-eval": CK1 + CK3 + CK2 + VR,
+    "finalize": CK2 + VR,
+}
+
+
+def payload_bytes(role, merged):
+    if role == 1:
+        return CX_BYTES + (CR_BYTES + DX_BYTES if merged else DIGEST_BYTES + INPUT_BYTES)
+    if role == 2:
+        return (11 if merged else 1) * RING_BYTES
+    raise ValueError(f"unknown proof role {role}")
+
+
+def geometry(role, mapping):
+    if mapping not in TUNED_CLIENT:
+        raise ValueError(f"unknown mapping {mapping!r}")
+    k, s, n = 349, 12, 2443
+    if role == 1:
+        states, depth = (226, 19) if mapping == "shake96" else (151, 18)
+        bits = 128 + states * 1600 + SUFFIX_BITS + 2 * depth
+        pads = 1 + 24 * 43 + depth * (depth + 1) + 4 * depth
+        messages = 1 + 24 * 42 + 1 + depth * (depth + 1) + 3 * depth
+        if GKR != "separate":
+            # A paired round replaces four coefficients by three. Aligned
+            # rounds sharing an equality factor need only two.
+            saved = sum(j + (min(j - 1, 8) if GKR == "aligned" else 0)
+                        for j in range(1, depth + 1))
+            messages -= saved
+            pads -= saved
+        if TUNED:
+            k, s, n = TUNED_CLIENT[mapping][LAYOUT][GKR_MODES.index(GKR)]
+    elif role == 2:
+        bits, pads, messages = 72_192 + 36, 374, 358
+        if TUNED:
+            k, s, n = 194, 12, 3794
+    else:
+        raise ValueError(f"unknown proof role {role}")
+    # 129 trace-zero packing cells, two fingerprint masks, three PCS rows.
+    # The compact codec reconstructs u and f*, leaving data rows plus m.
+    nw = (bits + 127) // 128 + pads + 129 + 2
+    width = k - QUERIES
+    return {
+        "k": k, "s": s, "n": n, "t": QUERIES, "witness_cells": nw,
+        "opened_rows": (nw + width - 1) // width + 1, "messages": messages,
+    }
 
 
 def parse_args():
@@ -118,6 +200,10 @@ def environment(args, mapping, sources, binary):
         "wire": MAGIC.decode("ascii"),
         "affinity": sorted(os.sched_getaffinity(0)),
         "mapping": mapping,
+        "layout": LAYOUT,
+        "tuned": TUNED,
+        "gkr": GKR,
+        "proof_geometry": {str(i): geometry(i, mapping) for i in (1, 2)},
         "mode": "cold" if args.cold else "resident",
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "arch": platform.machine(),
@@ -146,14 +232,9 @@ def environment(args, mapping, sources, binary):
 
 def breakdown(data, role, mapping, merged):
     """Split one verified packet into payload, frontend proof and PCS bytes."""
-    if role == 1:
-        payload = 36 * RING_BYTES if merged else 32 + 5 * RING_BYTES + 1024
-        rows, messages = CLIENT_LAYOUT[mapping]
-    elif role == 2:
-        payload = (11 if merged else 1) * RING_BYTES
-        rows, messages = SERVER_LAYOUT
-    else:
-        raise ValueError(f"unknown proof role {role}")
+    payload = payload_bytes(role, merged)
+    profile = geometry(role, mapping)
+    k, rows, messages = profile["k"], profile["opened_rows"], profile["messages"]
     if not data.startswith(MAGIC, payload):
         raise ValueError(f"unexpected compact proof for role {role}")
 
@@ -163,7 +244,7 @@ def breakdown(data, role, mapping, merged):
         "magic_root_fingerprints": len(MAGIC) + DIGEST_BYTES + fingerprints,
         "masked_gkr_and_carry": FIELD_BYTES * messages,
         "packing": 129 * FIELD_BYTES,
-        "polygero_response": FIELD_BYTES * (3 * K + S - QUERIES),
+        "polygero_response": FIELD_BYTES * (3 * k + profile["s"] - QUERIES),
         "opened_rows": rows * QUERIES * FIELD_BYTES,
         "nonces": DIGEST_BYTES * QUERIES,
         "frontier_count": 8,
@@ -173,6 +254,9 @@ def breakdown(data, role, mapping, merged):
     count_end = sum(fields.values()) - fields["seal"]
     count_start = count_end - fields["frontier_count"]
     count = int.from_bytes(data[count_start:count_end], "little")
+    # Same cap as the Longfellow proof reader, before any frontier allocation.
+    if not 0 < count <= QUERIES * ((profile["n"] - 1).bit_length() + 1):
+        raise ValueError(f"proof {role} has invalid frontier length")
     fields["merkle_digests"] = DIGEST_BYTES * count
     if sum(fields.values()) != len(data):
         raise ValueError(f"proof {role} length differs from compact layout")
@@ -311,13 +395,22 @@ def preprocess(commands):
     commands.run("pre-client", "setup", PUBLIC_KEY, "client", "preq")
     commands.run("pre-server", "setup", "server", "preq", "prep")
     wd, row = commands.directory, commands.row
-    if size(wd / "preq") != PREQ_BYTES or size(wd / "prep") != PREP_BYTES:
-        raise ValueError("unexpected preprocessing packet length")
+    for name, expected in (("preq", PREQ_BYTES), ("prep", PREP_BYTES)):
+        measured = size(wd / name)
+        if measured != expected or measured != row[name + "_bytes"]:
+            raise ValueError(f"{name} length differs from layout or CLI report")
     row["local_client_pending_bytes"] = size(wd / "client/pending")
     row["local_server_pending_bytes"] = size(next((wd / "server/slots").glob("*/pending")))
+    if (row["local_client_pending_bytes"], row["local_server_pending_bytes"]) != (
+        CLIENT_PENDING, SERVER_PENDING
+    ):
+        raise ValueError("unexpected pending file length")
     if commands.args.cold:
         for party in ("client", "server"):
-            row[f"local_{party}_public_bytes"] = size(wd / f"{party}.public")
+            measured = size(wd / f"{party}.public")
+            if measured != PUBLIC_READ_BYTES["blind-eval"]:
+                raise ValueError(f"unexpected {party} public matrix file length")
+            row[f"local_{party}_public_bytes"] = measured
 
 
 def check_matrix_reads(row):
@@ -334,10 +427,16 @@ def check_matrix_reads(row):
 def account_packets(row, wd, mapping, merged):
     for file in ("setup", PUBLIC_KEY, "server/secret.bin", "state", "final"):
         row[file + "_bytes"] = size(wd / file)
+    expected_state = 16 + 1280 + DIGEST_BYTES + (0 if merged else PREQ_BYTES + PREP_BYTES)
+    if row["state_bytes"] != expected_state or row[PUBLIC_KEY + "_bytes"] != 96 + 15 * RING_BYTES + 32:
+        raise ValueError("unexpected state or public key length")
     for role, file, key in ((1, "req", "request"), (2, "rsp", "response")):
         if size(wd / file) != row[key + "_bytes"]:
             raise ValueError(f"{key} length differs from CLI report")
         row.update(breakdown((wd / file).read_bytes(), role, mapping, merged))
+        measured = row[key + "_bytes"] - row[f"wire{role}.payload_bytes"]
+        if measured != row[f"nizk{role}_bytes"]:
+            raise ValueError(f"proof {role} length differs from CLI report")
 
 
 def aggregate(row, offline_bytes, merged):
@@ -356,8 +455,11 @@ def aggregate(row, offline_bytes, merged):
     row["online.nonpcs_bytes"] = row["online.other_proof_bytes"] + row["online.payload_bytes"]
     if row["online.bytes"] != row["online.pcs_bytes"] + row["online.nonpcs_bytes"]:
         raise ValueError("online packet accounting mismatch")
-    if row["online.payload_bytes"] != (192_512 if merged else 25_632):
-        raise ValueError("unexpected online payload length")
+    # Split and merged transport the same public values. Only split also
+    # transmits a slot identifier alongside the online client payload.
+    public = CX_BYTES + CR_BYTES + DX_BYTES + PREP_BYTES + RING_BYTES
+    if row["online.payload_bytes"] + offline_bytes != public + (0 if merged else DIGEST_BYTES):
+        raise ValueError("unexpected per-slot public payload length")
 
     row["per_slot.bytes"] = row["online.bytes"] + row["offline.bytes"]
     row["first_use.bytes"] = row["per_slot.bytes"] + row[PUBLIC_KEY + "_bytes"]
@@ -461,7 +563,7 @@ def main():
     os.umask(0o077)
     args = parse_args()
     mapping = os.environ["QFRS_MAP"]
-    if mapping not in CLIENT_LAYOUT:
+    if mapping not in TUNED_CLIENT:
         raise ValueError(f"unknown mapping {mapping!r}")
     pin_cpu(args.cpu)
     out = args.out.resolve()
