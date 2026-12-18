@@ -10,7 +10,38 @@ OTHER = "b/public.bin"
 Q = 0xFFFFFFFF00000001
 RING = 512 * 8
 MDS = os.environ["QFRS_MAP"] == "mds"
-DOMAIN = b"BQFRS/MDS/" if MDS else b"BQFRS/"
+LAYOUT = os.environ.get("QFRS_LAYOUT", "original")
+TUNED = os.environ.get("QFRS_TUNED", "0") == "1"
+GKR = os.environ.get("QFRS_GKR", "separate")
+GKR_INDEX = ("separate", "joint-gkr", "aligned").index(GKR)
+JOINT = LAYOUT == "joint-mask"
+PREFIX = {"original": b"", "packed": b"P20/", "joint-mask": b"P21/"}[LAYOUT]
+DOMAIN = PREFIX + (b"BQFRS/MDS/" if MDS else b"BQFRS/")
+CX = 5 * RING
+CR = (25 if LAYOUT == "original" else 6) * RING
+DX = 16 if JOINT else 6 * RING
+HEAD = 0 if JOINT else 5 * RING
+ONLINE = 16 if JOINT else 1024
+PREQ = CR + DX - ONLINE
+PREP = 10 * RING
+CLIENT_PENDING = {"original": 154_016, "packed": 73_760, "joint-mask": 47_792}[LAYOUT]
+SERVER_PENDING = PREQ + PREP + 46_592 // 8 + 32
+# Regression vectors independent of the witness arithmetic in scripts/bench.py.
+# Each tuple is (baseline data rows, tuned k, tuned s, tuned data rows).
+# Columns are separate, joint-gkr, aligned. Only m and the data rows are sent.
+CLIENT_ROWS = {
+    "shake96": {
+        "original": ((19, 346, 17, 17), (18, 335, 17, 17), (18, 345, 17, 16)),
+        "packed": ((18, 337, 17, 17), (18, 326, 16, 17), (17, 335, 17, 16)),
+        "joint-mask": ((18, 332, 17, 17), (17, 337, 17, 16), (17, 330, 17, 16)),
+    },
+    "mds": {
+        "original": ((15, 319, 16, 15), (14, 307, 16, 15), (14, 300, 15, 15)),
+        "packed": ((15, 309, 16, 15), (14, 297, 15, 15), (13, 306, 15, 14)),
+        "joint-mask": ((14, 303, 15, 15), (14, 291, 15, 15), (13, 300, 15, 14)),
+    },
+}[os.environ["QFRS_MAP"]][LAYOUT][GKR_INDEX]
+CLIENT_MESSAGES = ((1406, 1235, 1127) if MDS else (1447, 1257, 1141))[GKR_INDEX]
 
 
 def check(condition, label):
@@ -29,7 +60,7 @@ def noncanonical(data, offset=0):
 
 
 def slot(cr):
-    check(len(cr) == 25 * RING, "incorrect c_r length")
+    check(len(cr) == CR, "incorrect c_r length")
     return hashlib.sha256(DOMAIN + b"split-slot/v1" + Path(PK).read_bytes() + cr).digest()
 
 
@@ -46,30 +77,93 @@ def ledger(*, used=(), pending=()):
     check(not list(Path("b/slots").iterdir()), "wrong key consumed a slot")
 
 
+def frontend_fields(front, depth, client, merged):
+    """Return selected frontend word offsets in bytes, plus the carry position."""
+    fields = []
+    paired = client and GKR != "separate"
+    # In a paired proof the carry precedes the SHAKE claim. R2 is unchanged.
+    otp = front if paired or not client else front + 16 * (1 + 24 * 42)
+    pos = front
+    if client:
+        claim = front + 16 if paired else front
+        fields.append(("SHAKE claim", claim))
+        pos = claim + 16
+        if not merged:
+            fields.append(("masked Keccak GKR", pos))
+        for layer in range(1, 25):
+            j = layer if paired and layer <= depth else 0
+            shared = min(8, j - 1) if j and GKR == "aligned" else 0
+            # Each of the first j rounds uses three words unless it is
+            # aligned. The remaining chi-only rounds each have two words.
+            starts = []
+            for r in range(19):
+                starts.append(pos)
+                pos += 16 * (3 if shared <= r < j else 2)
+            if merged:
+                fields.append((f"chi {layer} first coefficient", starts[0]))
+            fields.extend([
+                (f"chi {layer} first pair", starts[0] + 16),
+                (f"chi {layer} block boundary", starts[8] + 16),
+                (f"chi {layer} last coefficient", pos - 16),
+                (f"chi {layer} cross", pos),
+            ])
+            pos += 4 * 16  # chi terminal d, ma, mb, mc
+            if j:
+                # The selector in round j is always cubic, including aligned mode.
+                fields.append((f"tree selector {j} g2", starts[j - 1] + 32))
+                fields.append((f"tree cross {j}", pos))
+                if j == 1:
+                    fields.append(("first joint tree mb", pos + 16))
+                if j == depth:
+                    fields.append(("last joint tree mc", pos + 32))
+                pos += 3 * 16  # tree terminal d, mb, mc
+    if not paired:
+        check(pos == otp, "carry offset")
+        pos += 16
+        for layer in range(1, depth + 1):
+            fields.append((f"tree selector B {layer}", pos + 16))
+            fields.append((f"tree cross {layer}", pos + 16 * 2 * layer))
+            pos += 16 * (2 * layer + 3)
+        fields.extend([("masked tree GKR", otp + 16), ("tree terminal", pos - 16)])
+    check(pos == front + 16 * (CLIENT_MESSAGES if client else 358), "frontend word count")
+    return fields, otp, pos
+
+
 def mutations(packet, *, client, merged):
     """Exercise each packet field. Fail on unexpected proof or frontier geometry."""
-    if merged:
-        start = (36 if client else 11) * RING
-        payload = ([("C_x", 0), ("c_r", 5 * RING), ("d_x", 30 * RING),
-                    ("d_x input", 35 * RING)] if client else [("v", 0), ("u", 10 * RING)])
-        coefficients = payload
+    if client:
+        start = CX + CR + DX if merged else 32 + CX + ONLINE
+        payload = [("C_x", 0), ("c_r", CX)] if merged else [("slot id", 0), ("C_x", 32)]
+        coefficients = list(payload) if merged else [("C_x", 32)]
+        if JOINT:
+            # b is a byte string, not a ring coefficient. Cover all 16 bytes.
+            payload.extend((f"b byte {i}", start - ONLINE + i) for i in range(ONLINE))
+        elif merged:
+            payload.extend([("d_x", CX + CR), ("d_x input", CX + CR + HEAD)])
+            coefficients = list(payload)
+        else:
+            payload.extend([("d_x", 32 + CX), ("last online d byte", start - 1)])
+        depth = carry = 18 if MDS else 19
+        rows_base, k_tuned, s_tuned, rows_tuned = CLIENT_ROWS
     else:
-        start = 32 + 5 * RING + 1024 if client else RING
-        payload = ([("slot id", 0), ("C_x", 32), ("d_x", 32 + 5 * RING),
-                    ("last online d byte", start - 1)] if client else [("u", 0)])
-        coefficients = [("C_x", 32)] if client else [("u", 0)]
+        start = PREP + RING if merged else RING
+        payload = [("v", 0), ("u", PREP)] if merged else [("u", 0)]
+        coefficients = list(payload)
+        depth, carry = 17, 18
+        rows_base, k_tuned, s_tuned, rows_tuned = 5, 194, 12, 8
 
     # src/wire.rs transmits Z on t..2k, then m and the data rows.
     check(packet[start:start + 8] == b"BQFRS002", "unknown proof header")
-    depth, carry, nrow = ((18, 18, 18) if MDS else (19, 19, 22)) if client else (17, 18, 8)
-    k, s, t = 349, 12, 84
+    if TUNED:
+        k, s, t, data_rows = k_tuned, s_tuned, 60, rows_tuned
+    else:
+        k, s, t, data_rows = 349, 12, 84, rows_base
     front = start + 8 + 32 + 2 * 16
-    otp = front + (16 * (1 + 24 * 42) if client else 0)
-    packing = otp + 16 * (1 + depth * (depth + 1) + 3 * depth)
+    frontend, otp, packing = frontend_fields(front, depth, client, merged)
     pcs = packing + 16 * 129
     z = pcs + 16 * (k + s)
     rows = z + 16 * (2 * k - t)
-    nonce = rows + 16 * t * (nrow - 2)
+    nonce = rows + 16 * t * (data_rows + 1)
     count = nonce + 32 * t
     paths = int.from_bytes(packet[count:count + 8], "little")
     check(paths > 0 and count + 8 + 32 * paths + 32 == len(packet),
@@ -79,7 +173,6 @@ def mutations(packet, *, client, merged):
     fields = payload + [
         ("magic", start), ("root", start + 8), ("fingerprint 0", start + 40),
         ("fingerprint 1", start + 56), ("masked carry", otp),
-        ("masked tree GKR", otp + 16), ("tree terminal", packing - 16),
         ("packing u", packing), ("packing a", pcs - 16),
         ("PCS H", pcs), ("PCS Z", z), ("last Z value", rows - 1),
         ("PCS row", rows), ("last row entry", nonce - 1), ("PCS nonce", nonce),
@@ -87,21 +180,7 @@ def mutations(packet, *, client, merged):
     ]
     if not merged:
         fields += [("last fingerprint", front - 1), ("end of frontend", packing - 1)]
-    if client:
-        fields.append(("SHAKE claim", front))
-        # Every chi layer has 8 block and 11 wire pairs, then d, ma, mb, mc.
-        if not merged:
-            fields.append(("masked Keccak GKR", front + 16))
-        for layer in range(24):
-            for j in ((0, 1, 17, 37, 38) if merged else (1, 17, 37, 38)):
-                fields.append((f"chi {layer} field {j}", front + 16 * (1 + 42 * layer + j)))
-    pos = otp + 16
-    for layer in range(1, depth + 1):
-        fields.append((f"tree selector B {layer}", pos + 16))
-        fields.append((f"tree cross {layer}", pos + 16 * 2 * layer))
-        pos += 16 * (2 * layer + 3)
-    check(pos == packing, "tree end")
-
+    fields.extend(frontend)
     for name, offset in fields:
         yield name, flip(packet, offset), b""
     for name, offset in coefficients:
@@ -166,6 +245,22 @@ class CLI:
                 Path("bad.resp").write_bytes(data)
                 self.bad_final("NIZK2 " + name, "state", "req", "bad.resp", reason)
 
+    def cross_check(self):
+        """Optionally require a differently built verifier to reject both packets."""
+        binary = os.environ.get("QFRS_CROSS_BIN")
+        if not binary:
+            return
+        peer = CLI(binary, merged=self.merged)
+        preq = () if self.merged else ("preq",)
+        offline = () if self.merged else ("preq", "prep")
+        peer.reject("foreign request", self.prefix + "verify-request", "setup", PK, *preq, "req")
+        peer.reject("foreign transcript", self.prefix + "verify", "setup", PK, *offline,
+                    "req", "resp")
+        # Finalize reaches the response proof directly when the local state
+        # domain matches (e.g. a change of PCS geometry only).
+        peer.bad_final("foreign finalization", "state", "req", "resp")
+        print("PASS cross-binary request, transcript and finalization rejection", flush=True)
+
     def check_eval(self):
         self.accept("eval", "setup", "a", "input", "direct")
         direct = Path("direct").read_bytes()
@@ -198,5 +293,9 @@ class CLI:
     def finish(self):
         flow = "merged" if self.merged else "split"
         expected = (288 if self.merged else 295) - (2 if MDS else 0)
+        if JOINT:
+            # All 16 bytes of b are covered. No offline d fragment or
+            # ring-canonicality checks on b exist in this layout.
+            expected += 11 if self.merged else 6
         check(self.rejected == expected, f"{flow}: {self.rejected} rejections, expected {expected}")
         print(f"PASS {self.rejected} expected {flow} CLI rejections", flush=True)

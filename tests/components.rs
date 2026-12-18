@@ -1,6 +1,15 @@
 //! Run the component tests with the production arithmetic and XOF.
 //! The dependency's own test-only proof constructors are never enabled.
 use longfellow_zk::{mul, random, xof};
+
+const LAYOUT_DOMAIN: &[u8] = if cfg!(feature = "joint-mask") {
+    b"P21/"
+} else if cfg!(feature = "packed") {
+    b"P20/"
+} else {
+    b""
+};
+
 #[path = "../src/keccak.rs"]
 mod keccak;
 #[path = "../src/lattice.rs"]
@@ -30,6 +39,10 @@ mod first;
 #[path = "../src/simd.rs"]
 mod simd;
 
+#[cfg(feature = "joint-gkr")]
+#[path = "../src/joint.rs"]
+mod joint;
+
 #[path = "../src/dense.rs"]
 mod dense;
 
@@ -44,15 +57,34 @@ fn proof_shapes_match_the_compact_codec() {
     use layout::Role::{Client, Server};
     // Constants here are wire-format regression vectors, deliberately
     // independent of the formulas used by the prover and verifier.
-    let expected = if cfg!(feature = "mds") {
-        (216_640, 1_447, 1_406)
+    let layout = usize::from(cfg!(feature = "packed")) + usize::from(cfg!(feature = "joint-mask"));
+    let gkr = usize::from(cfg!(feature = "joint-gkr")) + usize::from(cfg!(feature = "aligned"));
+    let (active, bits, pads, messages) = if cfg!(feature = "mds") {
+        (
+            [216_640, 197_184, 185_920],
+            [293_988, 274_532, 263_268],
+            [1_447, 1_276, 1_168],
+            [1_406, 1_235, 1_127],
+        )
     } else {
-        (298_112, 1_489, 1_447)
+        (
+            [298_112, 278_656, 267_392],
+            [413_990, 394_534, 383_270],
+            [1_489, 1_299, 1_183],
+            [1_447, 1_257, 1_141],
+        )
     };
+    assert_eq!(Client.active(), active[layout]);
+    assert_eq!(Client.bits(), bits[layout]);
+    assert_eq!(Client.pads(), pads[gkr]);
+    assert_eq!(Client.messages(), messages[gkr]);
+    let independent = if cfg!(feature = "mds") { 42 } else { 43 };
     assert_eq!(
-        (Client.active(), Client.pads(), Client.messages()),
-        expected
+        Client.terminal_checks(),
+        if gkr == 0 { independent } else { 24 }
     );
+    assert_eq!(Server.terminal_checks(), 17);
+    assert_eq!(lattice::STMT_LEN, [147_520, 69_696, 45_136][layout]);
     assert_eq!(
         (Server.active(), Server.pads(), Server.messages()),
         (72_192, 374, 358)

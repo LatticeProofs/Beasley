@@ -6,7 +6,9 @@ from pathlib import Path
 
 # Isolated Python excludes the script directory. Add only this trusted directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import CLI, DOMAIN, OTHER, PK, RING, check, flip, ledger, slot
+from common import (
+    CLI, CR, CX, DOMAIN, DX, HEAD, JOINT, ONLINE, OTHER, PK, PREQ, RING, check, flip, ledger, slot,
+)
 
 
 def request(cli, suffix=""):
@@ -23,21 +25,19 @@ def bad_eval(cli, label, req, server="a", reason=b""):
 
 
 def as_split(req):
-    # Reframe the same C_x, c_r, d_x and proof. No new proof is generated.
-    cx, cr = req[:5 * RING], req[5 * RING:30 * RING]
-    head, mid, tail = (
-        req[30 * RING:35 * RING],
-        req[35 * RING:35 * RING + 1024],
-        req[35 * RING + 1024:36 * RING],
-    )
-    return cr + head + tail, slot(cr) + cx + mid + req[36 * RING:]
+    # Reframe the same statement without generating a second proof.
+    cx, cr = req[:CX], req[CX:CX + CR]
+    dx = req[CX + CR:CX + CR + DX]
+    preq = cr + dx[:HEAD] + dx[HEAD + ONLINE:]
+    split = slot(cr) + cx + dx[HEAD:HEAD + ONLINE] + req[CX + CR + DX:]
+    return preq, split
 
 
 def as_merged(preq, req):
-    cr, head, tail = preq[:25 * RING], preq[25 * RING:30 * RING], preq[30 * RING:]
-    check(len(preq) == 125952 and req[:32] == slot(cr), "split framing")
-    return (req[32:32 + 5 * RING] + cr + head + req[32 + 5 * RING:32 + 5 * RING + 1024]
-            + tail + req[32 + 5 * RING + 1024:])
+    cr = preq[:CR]
+    check(len(preq) == PREQ and req[:32] == slot(cr), "split framing")
+    dx = preq[CR:CR + HEAD] + req[32 + CX:32 + CX + ONLINE] + preq[CR + HEAD:]
+    return req[32:32 + CX] + cr + dx + req[32 + CX + ONLINE:]
 
 
 def main():
@@ -48,13 +48,13 @@ def main():
         cli.reject("wrong input length", "merged-request", "setup", PK, "bad.input",
                    "bad.state", "bad.req", absent=("bad.state", "bad.req"))
     req = request(cli)
-    j = slot(req[5 * RING:30 * RING])
+    j = slot(req[CX:CX + CR])
     state = Path("state").read_bytes()
     cli.reject("wrong setup", "merged-verify-request", "other.setup", PK, "req")
     cli.reject("wrong public key", "merged-verify-request", "setup", OTHER, "req")
     bad_eval(cli, "wrong server", "req", "b")
     cli.check_mutations(req, client=True)
-    for offset in (0, 5 * RING, 35 * RING, -1):
+    for offset in (0, CX, CX + CR + HEAD, -1):
         Path("bad.req").write_bytes(flip(req, offset))
         bad_eval(cli, "invalid request spent a slot", "bad.req")
         ledger()
@@ -66,6 +66,7 @@ def main():
     cli.accept("merged-verify", "setup", PK, "req", "resp")
     cli.accept("merged-finalize", "setup", PK, "state", "req", "resp", "out")
     direct = cli.check_eval()
+    cli.cross_check()
     resp = Path("resp").read_bytes()
     cli.check_mutations(resp, client=False)
     for offset in (0, 10 * RING, -1):
@@ -82,7 +83,7 @@ def main():
 
     # Reblind the same input. Concurrent uses must have exactly one winner.
     req2 = request(cli, "2")
-    j2 = slot(req2[5 * RING:30 * RING])
+    j2 = slot(req2[CX:CX + CR])
     check(j2 != j, "blinding repeated")
     cli.bad_final("swapped state", "state2", "req", "resp")
     cli.bad_final("swapped response", "state2", "req2", "resp")
@@ -101,7 +102,7 @@ def main():
     Path("cross.preq").write_bytes(preq)
     Path("cross.req").write_bytes(split)
     cli.reject("merged proof as split", "verify-request", "setup", PK, "cross.preq", "cross.req")
-    for data in (preq, flip(preq, -1)):
+    for data in ((preq,) if JOINT else (preq, flip(preq, -1))):
         Path("used.preq").write_bytes(data)
         cli.reject("split reopened merged slot", "pre-server", "setup", "a", "used.preq",
                    "bad.prep", absent=("bad.prep",), reason=b"replayed c_r")
@@ -123,7 +124,7 @@ def main():
     # A valid merged request must not take over a pending split reservation.
     req3 = request(cli, "3")
     preq3, _ = as_split(req3)
-    j3 = slot(preq3[:25 * RING])
+    j3 = slot(preq3[:CR])
     Path("reserved.preq").write_bytes(preq3)
     cli.accept("pre-server", "setup", "a", "reserved.preq", "reserved.prep")
     ledger(used=(j, j2), pending=(j3,))
