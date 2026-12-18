@@ -1,5 +1,7 @@
 # Beasley single-core measurements
 
+This page covers the original profiles. See [the branch acceptance report](ACCEPTANCE.md) for the new experiments, commands and results.
+
 Measured 17 December 2026 on one logical CPU of an AMD EPYC 9634. Each of the eight groups uses 3 warmups and 30 measured trials. The controller and every role run sequentially on CPU 20. Each Rust process checks its singleton CPU mask. The release binaries use Rust 1.95.0, native instructions, glibc and OpenSSL 3.5.5. See [reproduction commands](README.md) and the raw data below.
 
 Every trial uses fresh setup, key generation, blinding, masks and a random 16-byte input. Split mode samples that input after both offline commands. Each trial passed public verification of both proofs and gave the same 16-byte token as direct Eval for that mapping. The two mappings define different functions. Both modes retain masked proofs. These checks establish functional results only. The custom proof composition and the two message schedules still need independent security analysis.

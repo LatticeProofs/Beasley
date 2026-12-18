@@ -4,7 +4,26 @@ Beasley is a Rust research implementation of a lattice-based verifiable obliviou
 
 **Research use only.** Both proofs use masking. The combined protocol still lacks a joint zero-knowledge proof, a full extraction argument and a Fiat–Shamir security analysis. Use synthetic inputs and disposable keys.
 
-[Protocol and file formats](PROTOCOL.md) · [Code guide](DEVELOPMENT.md) · [Measurements](BENCHMARK.md)
+[Communication experiments and acceptance](ACCEPTANCE.md) · [Default protocol](PROTOCOL.md) · [Code guide](DEVELOPMENT.md) · [Earlier baseline](BENCHMARK.md)
+
+## Try the smaller proofs
+
+The `communication-optimizations` branch keeps the original defaults. To run all five optimizations, choose one of the following examples. The [acceptance report](ACCEPTANCE.md) explains the new payloads, 50-query PCS parameters, paired sumcheck, single-core timings and proof sizes for both mappings. These experiments still require security review.
+
+```bash
+bash run.sh --joint-mask --tuned --aligned demo              # SHAKE96, split
+bash run.sh --mds --joint-mask --tuned --aligned demo        # MDS, split
+bash run.sh --mds --joint-mask --tuned --aligned demo --merged
+```
+
+Cold split medians in bytes for all five optimizations, including both proofs. The full slot includes 65,536 B of preprocessing.
+
+| Map | PCS | Other proof | Proof pair | Online incl. payload | Full slot |
+|---|---:|---:|---:|---:|---:|
+| MDS | 64,928 | 28,032 | 92,960 | 117,584 | 183,120 |
+| SHAKE96 | 68,176 | 28,256 | 96,432 | 121,056 | 186,592 |
+
+Use the same build for both roles and verification. For the payload changes alone, use `--joint-mask` without `--tuned --aligned`. The protocol description, file lengths and unflagged commands below refer to the baseline unless stated otherwise.
 
 ## Run a complete exchange
 

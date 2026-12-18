@@ -1,5 +1,7 @@
 # Protocol and file formats
 
+This page describes the default parameters and layouts. For the experimental payloads, paired sumcheck and 50-query PCS, see [Communication experiments](ACCEPTANCE.md#what-changed).
+
 [Quick start](README.md) · [Code guide](DEVELOPMENT.md) · [Packet costs](BENCHMARK.md)
 
 This is a local demonstration of the protocol. Each file in a command denotes raw bytes. The only public inputs the parties need before a run are the authenticated setup and public key. Keep the private files under separate access control in any multi-user experiment.

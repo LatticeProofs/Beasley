@@ -1,5 +1,7 @@
 # Reading and changing Beasley
 
+This page covers the original profiles. See [the branch acceptance report](ACCEPTANCE.md) for the new experiments, commands and results.
+
 [Quick start](README.md) · [Protocol](PROTOCOL.md) · [Benchmark report](BENCHMARK.md)
 
 ## Follow one request
