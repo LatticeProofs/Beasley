@@ -31,7 +31,8 @@ pub fn request(setup: &[u8], pk: &[u8], x: &[u8; 16]) -> Res<(Vec<u8>, Vec<u8>, 
 
 fn statement<'a>(pk: &[u8], req: &'a [u8]) -> Res<(Vec<u8>, &'a [u8])> {
     let (raw, proof) = split(req, RAW_REQUEST)?;
-    canonical(raw, RAW_REQUEST)?;
+    let ring_len = lattice::RING_END - CK_BYTES;
+    canonical(&raw[..ring_len], ring_len)?;
     Ok(([&pk[..CK_BYTES], raw].concat(), proof))
 }
 

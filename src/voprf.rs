@@ -38,11 +38,11 @@ pub const SETUP: usize = 96;
 
 // Public packet lengths in bytes, excluding the proof.
 pub const CR: usize = lattice::CR_BYTES;
-// Offline request: c_r and all d_0 coefficients except the input masks.
+// Offline: c_r and any public d_0 fragment. The joint layout only sends c_r.
 pub const PREQ: usize = CR + DX_BYTES - DX_INPUT_BYTES;
 pub const PREP: usize = 10 * RING;
 
-// Online request: slot identifier, C_x and the 128 masked input coefficients.
+// Online: j, C_x and either 128 masked coefficients or the 16-byte XOR.
 pub const RAW_REQUEST: usize = DIGEST_BYTES + CX_BYTES + DX_INPUT_BYTES;
 pub const RAW_RESPONSE: usize = RING; // u
 
@@ -78,6 +78,7 @@ fn check_pk(setup: &[u8], pk: &[u8]) -> Res<()> {
 }
 fn hash(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
+    h.update(LAYOUT_DOMAIN);
     for b in parts {
         h.update(b)
     }
@@ -243,7 +244,10 @@ pub fn request(
     let (rar, tail) = tail.split_at(CX_BYTES);
     let (d0, packed) = tail.split_at(DX_BYTES);
     canonical(cr, CR)?;
-    canonical(d0, DX_BYTES)?;
+    // In the joint layout this field is an unrestricted 128-bit pad.
+    if !cfg!(feature = "joint-mask") {
+        canonical(d0, DX_BYTES)?;
+    }
     canonical(rar, CX_BYTES)?;
     let prebits: Vec<_> = bits(packed).collect();
     consume(dir)?;

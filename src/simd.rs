@@ -497,6 +497,13 @@ fn doubles(c: &[[u64; 2]], t: usize, stride: usize, bits: usize) -> bool {
     })
 }
 
+// Only the systematic 2,560 words are doubling runs for MDS.
+// Its seven extra words use the generic path along with the sign bits.
+#[cfg(target_arch = "x86_64")]
+const MDS_CLIENT_LEN: usize = 128 + 2567 * 64 + super::lattice::SUFFIX;
+#[cfg(target_arch = "x86_64")]
+const SHAKE96_CLIENT_LEN: usize = 128 + 2560 * 96 + super::lattice::SUFFIX;
+
 pub(super) fn power_rows(c: &[[u64; 2]], t: usize, table: &[u128]) -> Option<Vec<u128>> {
     assert_eq!(table.len(), 8 * 256);
     assert!(t < 2);
@@ -515,8 +522,8 @@ pub(super) fn power_rows(c: &[[u64; 2]], t: usize, table: &[u128]) -> Option<Vec
                 }
             };
             match c.len() {
-                216640 | 298112 => {
-                    let m = if c.len() == 216640 { 64 } else { 96 };
+                MDS_CLIENT_LEN | SHAKE96_CLIENT_LEN => {
+                    let m = if c.len() == MDS_CLIENT_LEN { 64 } else { 96 };
                     let n = 128 + 2560 * m;
                     segment(&c[..128], 0, 0);
                     segment(&c[128..n], m, m);
@@ -737,12 +744,12 @@ fn doubling_weight_differential() {
             a = mul(a, a);
         }
     }
-    for n in [216640, 298112, 72192] {
+    for n in [MDS_CLIENT_LEN, SHAKE96_CLIENT_LEN, 72192] {
         let mut c = vec![[1u64, q - 2]; n];
         let regions = if n == 72192 {
             vec![(25600, 5120, 7, 6), (61440, 512, 21, 20)]
         } else {
-            let m = if n == 216640 { 64 } else { 96 };
+            let m = if n == MDS_CLIENT_LEN { 64 } else { 96 };
             vec![(128, 2560, m, m)]
         };
         for (start, count, stride, bits) in regions {

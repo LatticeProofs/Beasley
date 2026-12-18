@@ -1,4 +1,4 @@
-//! Masked quadratic sumchecks over GF(2^128). Every public constraint is
+//! Masked sumchecks over GF(2^128). Every public constraint is
 //! reconstructed from the public statement and the same Longfellow session.
 //! The verifier path takes no trace. Constants in characteristic two add by XOR.
 use super::*;
@@ -6,6 +6,8 @@ use super::*;
 mod dense;
 #[path = "first.rs"]
 mod first;
+#[path = "joint.rs"]
+mod joint;
 #[path = "simd.rs"]
 mod simd;
 use simd::{fold, outer};
@@ -19,21 +21,27 @@ pub(super) fn sample_pads(role: Role) -> Vec<u128> {
         .map(|w| u128::from_le_bytes(w.try_into().unwrap()))
         .collect();
     let mut off = usize::from(role == Role::Client);
-    for (n, chi) in schedule(role) {
-        off += 2 * n + usize::from(chi);
+    // A paired layer has a single coefficient stream, followed by two
+    // independent terminals. Never share their input, cross or product pads.
+    let terminal = |s: &mut [u128], off: usize| {
         s[off + 3] = mul(s[off], s[off + 1]);
-        off += 4;
+        off + 4
+    };
+    for j in 1..=role.keccak_layers() {
+        off += 2 * CHI_ROUNDS;
+        if j <= role.paired_layers() {
+            off += j - Role::shared_prefix(j);
+        }
+        off = terminal(&mut s, off + 1); // additional linear F pad
+        if j <= role.paired_layers() {
+            off = terminal(&mut s, off);
+        }
+    }
+    for j in role.paired_layers() + 1..=role.depth() {
+        off = terminal(&mut s, off + 2 * j);
     }
     assert_eq!(off, role.pads());
     s
-}
-
-// (variables, is_keccak) in transcript order, shared by the pad sampler
-// and the proof layout. The server has no sponge claim or Keccak layers.
-fn schedule(role: Role) -> impl Iterator<Item = (usize, bool)> {
-    (0..role.keccak_layers())
-        .map(|_| (CHI_ROUNDS, true))
-        .chain((1..=role.depth()).map(|n| (n, false)))
 }
 
 #[derive(Default, Clone)]
@@ -86,6 +94,52 @@ fn contract(v: &[u128], p: &[u128]) -> u128 {
         fold(&mut a, r);
     }
     a[0]
+}
+
+/// The independent terminal messages are all fixed before drawing either
+/// child batching challenge. Entries are (masked value, committed pad index).
+struct Terminal {
+    linear: Option<(u128, usize)>,
+    b: (u128, usize),
+    c: (u128, usize),
+    rho: u128,
+}
+
+impl Terminal {
+    fn batch(self, a: u128) -> Lin {
+        let (b, ib) = self.b;
+        let (c, ic) = self.c;
+        let mut out = Lin::new(0);
+        if let Some((f, i)) = self.linear {
+            let a2 = mul(a, a);
+            out.k = f ^ mul(a, b) ^ mul(a2, c);
+            out.term(i, self.rho);
+            out.term(ib, mul(self.rho, a));
+            out.term(ic, mul(self.rho, a2));
+        } else {
+            out.k = b ^ mul(a, c);
+            out.term(ib, self.rho);
+            out.term(ic, mul(self.rho, a));
+        }
+        out
+    }
+}
+
+/// A verifier retains only the affine claim, previous point and selector.
+struct TreeState {
+    claim: Lin,
+    previous: Vec<u128>,
+    beta: u128,
+    levels: Option<Vec<(Vec<u128>, Vec<u128>)>>,
+}
+
+impl TreeState {
+    fn take_level(&mut self) -> Res<Option<(Vec<u128>, Vec<u128>)>> {
+        self.levels
+            .as_mut()
+            .map(|levels| levels.pop().ok_or_else(|| "missing tree layer".to_string()))
+            .transpose()
+    }
 }
 
 struct Session<'t, 's> {
@@ -145,16 +199,85 @@ impl Session<'_, '_> {
         self.pad += 1;
         (i, self.w.map_or(0, |p| p.pads[i]))
     }
-    // Factor the publicly known current weight out of each block and
-    // tree sumcheck. Once the block coordinates have been folded, absorb
-    // the remaining nonseparable weights into two linear maps on the wires.
-    // All three cases require just two independently masked coefficients.
+
+    /// Commit each outgoing coefficient to the transcript under its own
+    /// precommitted pad. Retain the unmasked evaluation as an affine claim.
+    fn reduce_round(
+        &mut self,
+        claim: &mut Lin,
+        round: dense::Round,
+        message: joint::Message,
+    ) -> Res<(u128, u128)> {
+        let (mut words, count) = match message {
+            joint::Message::Quadratic([a, b]) => ([a, b, 0], 2),
+            joint::Message::Cubic(cs) => (cs, 3),
+        };
+        let start = self.pad;
+        for word in &mut words[..count] {
+            let (_, pad) = self.next();
+            *word = self.msg(*word ^ pad)?;
+        }
+        let r = self.draw();
+        let [a, b, c, factor] = round.coefficients(r);
+        let [scale, m0, m1, m2] = if count == 3 {
+            joint::cubic_weights(r)
+        } else {
+            [a, b, c, 0]
+        };
+        claim.scale(scale);
+        for (j, k) in [m0, m1, m2].into_iter().take(count).enumerate() {
+            claim.k ^= mul(k, words[j]);
+            claim.term(start + j, k);
+        }
+        Ok((r, factor))
+    }
+
+    // Always retain the full terminal identity, even in joint mode. Each
+    // call uses fresh pads and a separate nonzero challenge for the cross term.
+    fn terminal(
+        &mut self,
+        claim: &mut Lin,
+        chi: bool,
+        weight: u128,
+        [va, vb, vc]: [u128; 3],
+    ) -> Res<Terminal> {
+        // Fresh pad D masks the cross coefficient before sampling nonzero rho.
+        let (ia, pa) = if chi { self.next() } else { (0, 0) };
+        let (ib, pb) = self.next();
+        let (ic, pc) = self.next();
+        let (id, pd) = self.next();
+        let (ip, _) = self.next();
+        let d = self.msg(mul(vb, pc) ^ mul(vc, pb) ^ pd)?;
+        let rho = self.rho();
+        let ma = if chi { self.msg(va ^ mul(rho, pa))? } else { 0 };
+        let mb = self.msg(vb ^ mul(rho, pb))?;
+        let mc = self.msg(vc ^ mul(rho, pc))?;
+        let mut val = mul(mb, mc) ^ mul(rho, d);
+        let wr = mul(weight, rho);
+        if chi {
+            val ^= ma;
+            claim.term(ia, wr);
+        }
+        claim.k ^= mul(weight, val);
+        claim.term(id, wr);
+        claim.term(ip, mul(wr, rho));
+        Ok(Terminal {
+            linear: chi.then_some((ma, ia)),
+            b: (mb, ib),
+            c: (mc, ic),
+            rho,
+        })
+    }
+
+    /// An ordinary layer has either Keccak factors or a previous tree
+    /// point. A paired layer also carries the independent tree claim.
     fn layer(
         &mut self,
         mut claim: Lin,
         mut data: Option<Columns>,
         factors: Option<(&[u128], &[u128], usize)>,
         prev_tree: Option<(&[u128], u128)>,
+        mut paired: Option<&mut TreeState>,
     ) -> Res<(Lin, Vec<u128>, u128)> {
         let chi = factors.is_some();
         let n = if chi {
@@ -178,6 +301,33 @@ impl Session<'_, '_> {
                 return Err("Keccak factors".into());
             }
         }
+        let mut partner = if let Some(state) = paired.as_deref_mut() {
+            let (block, _, _) = factors.ok_or("missing joint Keccak factors")?;
+            let depth = state.previous.len() + 1;
+            let shared = Role::shared_prefix(depth);
+            if prev_tree.is_some()
+                || depth > CHI_ROUNDS
+                || block[..shared] != state.previous[..shared]
+            {
+                return Err("joint layer shape or equality mismatch".into());
+            }
+            // Both incoming claims, the two selectors and the carry message
+            // have already been fixed. Batch afresh at every paired layer.
+            let mix = self.rho();
+            let mut rhs = std::mem::take(&mut state.claim);
+            rhs.scale(mix);
+            claim.add(rhs);
+            let level = state.take_level()?;
+            Some(joint::Partner::new(
+                std::mem::take(&mut state.previous),
+                state.beta,
+                shared,
+                mix,
+                level,
+            ))
+        } else {
+            None
+        };
         for step in 0..n {
             let round = if let Some((previous, beta)) = prev_tree {
                 if step == 0 {
@@ -204,24 +354,26 @@ impl Session<'_, '_> {
                     // Unit leading factor, including on omitted leaf pairs.
                     simd::trimmed_cubic(&z.b, &z.c, &previous[step..], 1, 0)
                 } else {
-                    simd::wire_quadratic(&z.a, &z.b, &z.c)
+                    let mut cs = simd::wire_quadratic(&z.a, &z.b, &z.c);
+                    if partner.as_ref().is_some_and(|other| step < other.depth()) {
+                        cs[1] = joint::wire_linear(&z.a, &z.b, &z.c, cs);
+                    }
+                    cs
                 }
             } else {
                 [0; 3]
             };
-            let [v0, v1] = round.message(leading, cs);
-            let (i, s0) = self.next();
-            let (_, s1) = self.next();
-            let m0 = self.msg(v0 ^ s0)?;
-            let m1 = self.msg(v1 ^ s1)?;
-            let r = self.draw();
-            let [a, b, c, factor] = round.coefficients(r);
+            let message = if let Some(other) = &partner {
+                other.message(step, factors.unwrap().0, leading, cs)
+            } else {
+                joint::Message::Quadratic(round.message(leading, cs))
+            };
+            let (r, factor) = self.reduce_round(&mut claim, round, message)?;
             leading = mul(leading, factor);
             points.push(r);
-            claim.scale(a);
-            claim.k ^= mul(b, m0) ^ mul(c, m1);
-            claim.term(i, b);
-            claim.term(i + 1, c);
+            if let Some(other) = &mut partner {
+                other.fold(step, factors.unwrap().0, r);
+            }
             if let Some((_, w, a)) = packed {
                 if step < 8 {
                     match step {
@@ -255,48 +407,30 @@ impl Session<'_, '_> {
             // Keccak terminals already include every weight in F and D.
             1
         };
-        let [va, vb, vc] = data.as_ref().map_or([0; 3], |z| [z.a[0], z.b[0], z.c[0]]);
-        // Fresh pad D masks the cross coefficient before sampling nonzero rho.
-        let (ia, pa) = if chi { self.next() } else { (0, 0) };
-        let (ib, pb) = self.next();
-        let (ic, pc) = self.next();
-        let (id, pd) = self.next();
-        let (ip, _) = self.next();
-        let d = self.msg(mul(vb, pc) ^ mul(vc, pb) ^ pd)?;
-        let rho = self.rho();
-        let ma = if chi { self.msg(va ^ mul(rho, pa))? } else { 0 };
-        let mb = self.msg(vb ^ mul(rho, pb))?;
-        let mc = self.msg(vc ^ mul(rho, pc))?;
-        let mut val = mul(mb, mc) ^ mul(rho, d);
-        let wr = mul(weight, rho);
-        if chi {
-            val ^= ma;
-            claim.term(ia, wr);
-        }
-        claim.k ^= mul(weight, val);
-        claim.term(id, wr);
-        claim.term(ip, mul(wr, rho));
+        let values = data.as_ref().map_or([0; 3], |z| [z.a[0], z.b[0], z.c[0]]);
+        let primary = self.terminal(&mut claim, chi, weight, values)?;
+        let secondary = if let Some(other) = partner {
+            let depth = other.depth();
+            let (weight, values) = other.terminal();
+            Some((depth, self.terminal(&mut claim, false, weight, values)?))
+        } else {
+            None
+        };
         if let Some(p) = self.w {
             if claim.at(&p.pads) != 0 {
                 return Err("prover layer consistency check failed".into());
             }
         }
         self.rows.push(claim);
-        // Fresh powers only after all masked terminal values are fixed.
+        // Independent child claims, only after both masked terminals.
         let a = self.draw();
-        let a2 = mul(a, a);
-        let mut out = Lin::new(0);
-        if chi {
-            out.k = ma ^ mul(a, mb) ^ mul(a2, mc);
-            out.term(ia, rho);
-            out.term(ib, mul(rho, a));
-            out.term(ic, mul(rho, a2));
-        } else {
-            out.k = mb ^ mul(a, mc);
-            out.term(ib, rho);
-            out.term(ic, mul(rho, a));
+        if let Some((depth, terminal)) = secondary {
+            let state = paired.ok_or("missing joint tree")?;
+            state.beta = self.draw();
+            state.claim = terminal.batch(state.beta);
+            state.previous = points[..depth].to_vec();
         }
-        Ok((out, points, a))
+        Ok((primary.batch(a), points, a))
     }
 }
 
@@ -390,7 +524,7 @@ impl SpongeBoundary {
 }
 
 impl Session<'_, '_> {
-    fn shake(&mut self) -> Res<[SpongeBoundary; 2]> {
+    fn shake(&mut self, mut tree: Option<&mut TreeState>) -> Res<[SpongeBoundary; 2]> {
         let r: Vec<_> = (0..CHI_ROUNDS).map(|_| self.draw()).collect();
         let mut block = r[11..].to_vec();
         let mut b = eq(&block);
@@ -413,7 +547,10 @@ impl Session<'_, '_> {
         };
         for r in (0..keccak::RC.len()).rev() {
             claim.k ^= iota(r, &b, &w);
-            let (next, point, a) = self.layer(claim, None, Some((&block, &w, r)), None)?;
+            let partner = tree
+                .as_deref_mut()
+                .filter(|state| state.previous.len() < Role::Client.paired_layers());
+            let (next, point, a) = self.layer(claim, None, Some((&block, &w, r)), None, partner)?;
             claim = next;
             let prefix = contract(&b, &point[..8]);
             let e = eq(&point[8..]);
@@ -438,10 +575,14 @@ impl Session<'_, '_> {
         ])
     }
 
-    fn tree(&mut self, c: &[[u64; 2]], y: [u64; 2], role: Role) -> Res<Boundary> {
+    fn start_tree(
+        &mut self,
+        c: &[[u64; 2]],
+        y: [u64; 2],
+        role: Role,
+    ) -> Res<(tree::Leaves, TreeState)> {
         let l = c.len();
         let n = tree::width(l);
-        let h = tree::carry(l);
         if l != role.active() || y.iter().any(|&a| a >= tree::Q) {
             return Err("projection dimensions".into());
         }
@@ -455,9 +596,9 @@ impl Session<'_, '_> {
         if m >> 64 != 0 {
             return Err("noncanonical quotient reply".into());
         }
-        let mut leaves = tree::compact(c, [m as u32, (m >> 32) as u32], simd::power_rows)?;
+        let leaves = tree::compact(c, [m as u32, (m >> 32) as u32], simd::power_rows)?;
         let roots = tree::roots(y);
-        let mut levels = self.w.map(|p| {
+        let levels = self.w.map(|p| {
             let mut all = Vec::with_capacity(role.depth());
             all.push(tree::trimmed_columns(
                 &leaves,
@@ -473,21 +614,53 @@ impl Session<'_, '_> {
             all
         });
         let a = self.draw();
-        let mut claim = Lin::new(roots[0] ^ mul(a, roots[1]));
-        let mut previous = Vec::new();
-        let mut beta = a;
+        Ok((
+            leaves,
+            TreeState {
+                claim: Lin::new(roots[0] ^ mul(a, roots[1])),
+                previous: Vec::new(),
+                beta: a,
+                levels,
+            },
+        ))
+    }
+
+    fn tree(&mut self, c: &[[u64; 2]], y: [u64; 2], role: Role) -> Res<Boundary> {
+        let (leaves, mut state) = self.start_tree(c, y, role)?;
         for _ in 0..role.depth() {
-            let data = levels.as_mut().map(|all| {
-                let (b, c) = all.pop().unwrap();
-                Columns { a: vec![0], b, c }
-            });
-            let (next, point, a) = self.layer(claim, data, None, Some((&previous, beta)))?;
-            claim = next;
-            previous = point;
-            beta = a;
+            let data = state
+                .take_level()?
+                .map(|(b, c)| Columns { a: vec![0], b, c });
+            (state.claim, state.previous, state.beta) = self.layer(
+                state.claim,
+                data,
+                None,
+                Some((&state.previous, state.beta)),
+                None,
+            )?;
         }
-        if n != 1 << role.depth() || previous.len() != role.depth() {
+        Self::leaf_boundary(leaves, state, role)
+    }
+
+    fn leaf_boundary(mut leaves: tree::Leaves, state: TreeState, role: Role) -> Res<Boundary> {
+        let TreeState {
+            mut claim,
+            mut previous,
+            beta,
+            levels,
+        } = state;
+        let l = role.active();
+        let h = tree::carry(l);
+        if tree::width(l) != 1 << role.depth()
+            || previous.len() != role.depth()
+            || levels.is_some_and(|v| !v.is_empty())
+        {
             return Err("tree shape".into());
+        }
+        if role.paired_layers() != 0 {
+            // Convert selector-last transcript order back to the ordinary
+            // low-bit-first leaf address order, including the coordinate.
+            previous.reverse();
         }
         // The default constant of every leaf is one. Because the equality
         // polynomial sums to one, all those constants contribute 1+beta.
@@ -559,14 +732,31 @@ pub(super) fn run(
     let (c, y) = role.project(public, alpha, gamma)?;
     tm.project_ms = ms(now);
     let now = Instant::now();
+    // In joint mode the carry precedes the sponge claim. Count preparation
+    // and the final projection as tree time, all mixed rounds as Keccak time.
+    let (mut early_tree, tree_prepare_ms) = if role.paired_layers() != 0 {
+        let state = s.start_tree(&c, y, role)?;
+        (Some(state), ms(now))
+    } else {
+        (None, 0.0)
+    };
+    let now = if early_tree.is_some() {
+        Instant::now()
+    } else {
+        now
+    };
     let sponge = if role == Role::Client {
-        Some(s.shake()?)
+        Some(s.shake(early_tree.as_mut().map(|(_, state)| state))?)
     } else {
         None
     };
     tm.keccak_ms = ms(now);
     let now = Instant::now();
-    let mut out = s.tree(&c, y, role)?;
+    let mut out = if let Some((leaves, state)) = early_tree {
+        Session::leaf_boundary(leaves, state, role)?
+    } else {
+        s.tree(&c, y, role)?
+    };
     if let Some(checks) = sponge {
         // Independent random batching of the three input equations, only
         // after the final layer reduction. Padding and sponge shifts are fixed.
@@ -576,7 +766,7 @@ pub(super) fn run(
     }
     if s.pad != role.pads()
         || s.sent.len() != role.messages()
-        || s.rows.len() != role.depth() + role.keccak_layers()
+        || s.rows.len() != role.terminal_checks()
     {
         return Err("transcript layout".into());
     }
@@ -603,6 +793,6 @@ pub(super) fn run(
             })
         }
     }
-    tm.tree_ms = ms(now);
+    tm.tree_ms = tree_prepare_ms + ms(now);
     Ok((CommitmentStatement { claim, a, b }, s.sent))
 }

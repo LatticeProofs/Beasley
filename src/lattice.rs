@@ -1,11 +1,13 @@
 //! Client ring equations over Z_q[X]/(X^512 + 1).
 //!
 //! The statement contains two 32-byte keys (ck1 then ck3) followed by
-//! C_x[5], c_r[25], d_x[6]. Coefficients use canonical little-endian u64.
-//! Applications must check the two seeds against the expected public key.
+//! C_x[5], c_r[25], d_x[6]. With packed, c_r has six rings. With joint-mask,
+//! a 16-byte string b replaces d_x. Only ring coefficients are canonical
+//! little-endian u64s. Check both seeds against the expected public key.
 //!
 //! Layout of binary variables, one byte per bit inside the prover:
 //! x[128] | SHAKE[8*OUT] | R+ R- | rho_r+ rho_r- | rho_x+ rho_x-.
+//! Joint-mask omits rho_x and reconstructs sigma from b and the existing x.
 //! Every sign block is in polynomial-major order. Bits run from least
 //! significant to most significant within each input or SHAKE byte.
 
@@ -22,28 +24,65 @@ const EXTRA_WORDS: usize = 7;
 const H: usize = super::keccak::OUT * 8;
 // The private suffix starts with the positive and negative signs of R.
 pub(super) const R_SIGN_BITS: usize = 2 * 10 * N;
-pub(super) const SUFFIX: usize = R_SIGN_BITS + 2 * (30 + 11) * N;
+const CK3_ROWS: usize = if cfg!(feature = "packed") { 6 } else { 25 };
+const CK3_COLS: usize = if cfg!(feature = "packed") { 11 } else { 30 };
+const RHO_R_END: usize = R_SIGN_BITS + 2 * CK3_COLS * N;
+const RHO_X_BITS: usize = if cfg!(feature = "joint-mask") {
+    0
+} else {
+    2 * 11 * N
+};
+pub(super) const SUFFIX: usize = RHO_R_END + RHO_X_BITS;
+#[cfg(all(feature = "joint-mask", not(feature = "packed")))]
+compile_error!("joint-mask requires packed");
 
 // Both protocols reconstruct the same R1 statement. These offsets are
 // bytes in ck1 || ck3 || C_x || c_r || d_x, before any transport framing.
 pub(super) const RING_BYTES: usize = N * 8;
 pub(super) const CK_BYTES: usize = 2 * 32;
 pub(super) const CX_BYTES: usize = 5 * RING_BYTES;
-pub(super) const CR_BYTES: usize = 25 * RING_BYTES;
-pub(super) const DX_BYTES: usize = 6 * RING_BYTES;
+pub(super) const CR_BYTES: usize = CK3_ROWS * RING_BYTES;
+pub(super) const DX_BYTES: usize = if cfg!(feature = "joint-mask") {
+    X / 8
+} else {
+    6 * RING_BYTES
+};
 pub(super) const CR_START: usize = CK_BYTES + CX_BYTES;
 pub(super) const DX_START: usize = CR_START + CR_BYTES;
 pub(super) const STMT_LEN: usize = DX_START + DX_BYTES;
 
-// Relative to d_x, the first X coefficients of its last ring carry x.
-// The split request keeps exactly these masks private until x is added.
-pub(super) const DX_HEAD_BYTES: usize = 5 * RING_BYTES;
-pub(super) const DX_INPUT_BYTES: usize = X * 8;
+// Joint-mask ends the ring payload immediately before b. In the other
+// modes the final six rings contain a separate commitment to x.
+pub(super) const RING_END: usize = if cfg!(feature = "joint-mask") {
+    DX_START
+} else {
+    STMT_LEN
+};
+const CR_END_ROW: usize = 5 + CK3_ROWS;
+const R1_ROWS: usize = (RING_END - CK_BYTES) / RING_BYTES;
+
+// The split request withholds the 128 masks covering x. In joint-mask
+// this includes all of sigma, so there is no public d_0 fragment.
+pub(super) const DX_HEAD_BYTES: usize = if cfg!(feature = "joint-mask") {
+    0
+} else {
+    5 * RING_BYTES
+};
+pub(super) const DX_INPUT_BYTES: usize = if cfg!(feature = "joint-mask") {
+    X / 8
+} else {
+    X * 8
+};
 pub(super) const DX_INPUT_START: usize = DX_START + DX_HEAD_BYTES;
 pub(super) const DX_INPUT_END: usize = DX_INPUT_START + DX_INPUT_BYTES;
 
 const CK1: &[u8] = b"Beasley-QFRS-v1/ck1\0";
+#[cfg(not(feature = "packed"))]
 const CK3: &[u8] = b"Beasley-QFRS-v1/ck3\0";
+#[cfg(all(feature = "packed", not(feature = "joint-mask")))]
+const CK3: &[u8] = b"Beasley-QFRS-v1/ck3-packed-20\0";
+#[cfg(feature = "joint-mask")]
+const CK3: &[u8] = b"Beasley-QFRS-v1/ck3-joint-mask-21\0";
 const VR: &[u8] = b"Beasley-QFRS-v1/Vr\0";
 type E = [u64; 2]; // a + bu with u^2 = 7
 
@@ -208,8 +247,9 @@ fn matrix(tag: &'static [u8], seed: &[u8], rows: usize, cols: usize) -> Rc<Vec<u
     })
 }
 pub(super) fn prewarm(setup: &[u8; 96]) {
+    #[cfg(not(feature = "joint-mask"))]
     matrix(CK1, &setup[..32], 6, 11);
-    matrix(CK3, &setup[32..64], 25, 30);
+    matrix(CK3, &setup[32..64], CK3_ROWS, CK3_COLS);
     matrix(server::CK2, &setup[64..], 15, 20);
 }
 
@@ -235,10 +275,16 @@ fn public_matrix_cache_is_exact() {
 
 #[path = "public_xof.rs"]
 mod public_xof;
-// Uniform row-major A and B. Fold the public factor 2 into the B rows
-// when computing A*rho || 2*B*rho + msg. V_r^T has only five rows.
+// Commitments have the form A*rho || q_m*B*rho + message. Only the
+// packed ck3 commitment changes q_m. V_r^T has only five rows.
 fn expand_matrix(tag: &[u8], seed: &[u8], rows: usize, cols: usize) -> Vec<u64> {
     let count = rows * cols * N;
+    let packed_ck3 = cfg!(feature = "packed") && tag == CK3;
+    let message_modulus = if cfg!(feature = "joint-mask") {
+        1 << 21
+    } else {
+        1 << 20
+    };
     let input = [tag, seed].concat();
     let mut request = count + 16;
     let mut out = Vec::with_capacity(count);
@@ -252,10 +298,12 @@ fn expand_matrix(tag: &[u8], seed: &[u8], rows: usize, cols: usize) -> Vec<u64> 
         for b in bytes.chunks_exact(8) {
             let a = u64::from_le_bytes(b.try_into().unwrap());
             if a < Q {
-                out.push(if out.len() >= 5 * cols * N {
-                    add(a, a)
-                } else {
+                out.push(if out.len() < 5 * cols * N {
                     a
+                } else if packed_ck3 {
+                    mul(a, message_modulus)
+                } else {
+                    add(a, a)
                 });
                 if out.len() == count {
                     return out;
@@ -413,21 +461,50 @@ fn put(out: &mut Vec<u8>, a: &[u64]) {
     }
 }
 
+// The bit planes are R+_0 through R+_9, then R-_0 through R-_9.
+// Pack at fixed coefficient positions. No ring multiplication is needed.
+#[cfg(feature = "packed")]
+fn pack_r(signs: &[u8]) -> [u64; N] {
+    assert_eq!(signs.len(), R_SIGN_BITS);
+    let mut message = [0u64; N];
+    for (i, plane) in signs.chunks_exact(N).enumerate() {
+        for (v, &bit) in message.iter_mut().zip(plane) {
+            *v |= u64::from(bit) << i;
+        }
+    }
+    message
+}
+
 /// Draw fresh client randomness for authenticated ck1 || ck3.
-/// Return (c_r, R*A_r, private opening bits, d_0). Split mode sends c_r
-/// and the input-independent fragment of d_0 during preprocessing.
+/// Return (c_r, R*A_r, private opening bits, d_0). In joint-mask d_0
+/// is the fresh, private sigma. Only c_r is sent in that mode's first packet.
 /// Merged mode keeps all four values in memory until it forms the request.
 /// Each invocation supplies exactly one request.
 pub fn preprocess(ck: &[u8; 64]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-    let mut bits = sample_signs(&[10 * N, 30 * N]);
+    let bits = sample_signs(&[10 * N, CK3_COLS * N]);
     let ntt = Ntt::new();
     let mut cr = ntt.apply(
-        matrix(CK3, &ck[32..], 25, 30).to_vec(),
+        matrix(CK3, &ck[32..], CK3_ROWS, CK3_COLS).to_vec(),
         signed(&bits[R_SIGN_BITS..]),
     );
+    #[cfg(not(feature = "packed"))]
     for (v, &bit) in cr[5 * N..].iter_mut().zip(&bits[..R_SIGN_BITS]) {
         *v = add(*v, bit as u64);
     }
+    #[cfg(feature = "packed")]
+    for (v, value) in cr[5 * N..].iter_mut().zip(pack_r(&bits[..R_SIGN_BITS])) {
+        *v = add(*v, value);
+    }
+    #[cfg(feature = "joint-mask")]
+    let d0 = {
+        // Only the low 128 coefficients receive a 21st bit.
+        let sigma = random(X / 8);
+        for (i, v) in cr[5 * N..5 * N + X].iter_mut().enumerate() {
+            let bit = (sigma[i / 8] >> (i % 8)) & 1;
+            *v = add(*v, u64::from(bit) << 20);
+        }
+        sigma
+    };
     let mut cr_bytes = Vec::with_capacity(CR_BYTES);
     put(&mut cr_bytes, &cr);
     // RO_r(c_r) is laid out as the transpose of the 10 by 5 matrix A_r.
@@ -437,11 +514,16 @@ pub fn preprocess(ck: &[u8; 64]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
     );
     let mut rar_bytes = Vec::with_capacity(CX_BYTES);
     put(&mut rar_bytes, &rar);
-    let rho_x = sample_signs(&[11 * N]);
-    let d = ntt.apply(matrix(CK1, &ck[..32], 6, 11).to_vec(), signed(&rho_x));
-    let mut d0 = Vec::with_capacity(DX_BYTES);
-    put(&mut d0, &d);
-    bits.extend(rho_x);
+    #[cfg(not(feature = "joint-mask"))]
+    let (bits, d0) = {
+        let mut bits = bits;
+        let rho_x = sample_signs(&[11 * N]);
+        let d = ntt.apply(matrix(CK1, &ck[..32], 6, 11).to_vec(), signed(&rho_x));
+        let mut d0 = Vec::with_capacity(DX_BYTES);
+        put(&mut d0, &d);
+        bits.extend(rho_x);
+        (bits, d0)
+    };
     (cr_bytes, rar_bytes, bits, d0)
 }
 
@@ -471,6 +553,11 @@ pub fn request_online(
     }
     statement.extend_from_slice(cr);
     statement.extend_from_slice(d0);
+    #[cfg(feature = "joint-mask")]
+    for (byte, &input) in statement[DX_INPUT_START..DX_INPUT_END].iter_mut().zip(x) {
+        *byte ^= input;
+    }
+    #[cfg(not(feature = "joint-mask"))]
     for (i, b) in statement[DX_INPUT_START..DX_INPUT_END]
         .chunks_exact_mut(8)
         .enumerate()
@@ -511,8 +598,8 @@ pub fn project(statement: &[u8], alpha: E, gamma: E) -> Result<(Vec<E>, E), Stri
     if alpha.into_iter().chain(gamma).any(|x| x >= Q) {
         return Err("noncanonical R1 challenge".into());
     }
-    let mut weights = [[1, 0]; 36];
-    for j in 1..36 {
+    let mut weights = [[1, 0]; R1_ROWS];
+    for j in 1..R1_ROWS {
         weights[j] = times(gamma, weights[j - 1]);
     }
     let mut powers = [[1, 0]; N];
@@ -521,7 +608,10 @@ pub fn project(statement: &[u8], alpha: E, gamma: E) -> Result<(Vec<E>, E), Stri
     }
     let modulus = plus([1, 0], times(alpha, powers[N - 1]));
     let mut target = [0, 0];
-    for (row, &weight) in statement[CK_BYTES..].chunks_exact(RING_BYTES).zip(&weights) {
+    for (row, &weight) in statement[CK_BYTES..RING_END]
+        .chunks_exact(RING_BYTES)
+        .zip(&weights)
+    {
         let mut eval = [0, 0];
         for (word, &power) in row.chunks_exact(8).zip(&powers) {
             let a = u64::from_le_bytes(word.try_into().unwrap());
@@ -533,9 +623,25 @@ pub fn project(statement: &[u8], alpha: E, gamma: E) -> Result<(Vec<E>, E), Stri
         target = plus(target, times(weight, eval));
     }
     let mut c = vec![[0; 2]; X + H + SUFFIX];
-    // pack(x) populates the first 128 coefficients of d_x's last row.
+    #[cfg(not(feature = "joint-mask"))]
     for (v, &a) in c[..X].iter_mut().zip(&powers) {
-        *v = times(weights[35], a);
+        *v = times(weights[R1_ROWS - 1], a);
+    }
+    #[cfg(feature = "joint-mask")]
+    {
+        // sigma_i = b_i + (1 - 2*b_i) x_i in Goldilocks. Move the
+        // public constant to the right. The existing x bits also feed SHAKE.
+        let b = &statement[DX_INPUT_START..DX_INPUT_END];
+        let high = scale(weights[CR_END_ROW - 1], 1 << 20);
+        for (i, v) in c[..X].iter_mut().enumerate() {
+            let w = times(high, powers[i]);
+            if (b[i / 8] >> (i % 8)) & 1 == 0 {
+                *v = w;
+            } else {
+                *v = minus([0, 0], w);
+                target = minus(target, w);
+            }
+        }
     }
     #[cfg(not(feature = "mds"))]
     // Each 96-bit SHAKE chunk maps directly to one residue.
@@ -561,24 +667,27 @@ pub fn project(statement: &[u8], alpha: E, gamma: E) -> Result<(Vec<E>, E), Stri
         &mut suffix[..R_SIGN_BITS],
     );
     adjoint(
-        &matrix(CK3, &statement[32..64], 25, 30),
-        &weights[5..30],
+        &matrix(CK3, &statement[32..64], CK3_ROWS, CK3_COLS),
+        &weights[5..CR_END_ROW],
         alpha,
         modulus,
-        &mut suffix[R_SIGN_BITS..80 * N],
+        &mut suffix[R_SIGN_BITS..RHO_R_END],
     );
+    #[cfg(not(feature = "joint-mask"))]
     adjoint(
         &matrix(CK1, &statement[..32], 6, 11),
-        &weights[30..],
+        &weights[CR_END_ROW..],
         alpha,
         modulus,
-        &mut suffix[80 * N..],
+        &mut suffix[RHO_R_END..],
     );
-    // c_r's message contains both sign blocks, so each bit has two uses.
-    for (poly, &weight) in suffix[..R_SIGN_BITS]
-        .chunks_exact_mut(N)
-        .zip(&weights[10..30])
-    {
+    // These are unsigned message bits even for the negative sign block.
+    // Each also has a signed contribution from C_x, already in suffix.
+    for (i, poly) in suffix[..R_SIGN_BITS].chunks_exact_mut(N).enumerate() {
+        #[cfg(not(feature = "packed"))]
+        let weight = weights[10 + i];
+        #[cfg(feature = "packed")]
+        let weight = scale(weights[10], 1u64 << i);
         for (v, &power) in poly.iter_mut().zip(&powers) {
             *v = plus(*v, times(weight, power));
         }
@@ -638,13 +747,14 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "joint-mask"))]
     #[test]
     fn offline_dx_matches_direct_commitment() {
         let ck = [0xb5; 64];
         let (cr, rar, signs, d0) = preprocess(&ck);
         let direct = Ntt::new().apply(
             matrix(CK1, &ck[..32], 6, 11).to_vec(),
-            signed(&signs[80 * N..]),
+            signed(&signs[RHO_R_END..]),
         );
         // Private differential test only. No slot is used twice on the wire.
         for x in [[0; 16], [0xff; 16], [0xa5; 16]] {
@@ -656,7 +766,107 @@ mod tests {
             }
             let mut bytes = Vec::new();
             put(&mut bytes, &expected);
-            assert_eq!(&stmt[64 + 30 * N * 8..], &bytes);
+            assert_eq!(&stmt[DX_START..], &bytes);
+        }
+    }
+
+    #[cfg(feature = "packed")]
+    #[test]
+    fn packed_cr_matches_negacyclic_reference() {
+        // Rebuild the final row from raw SHAKE words and schoolbook
+        // convolution, without using the NTT or the scaled matrix cache.
+        let ck = [0x75; 64];
+        let (cr, _, bits, d0) = preprocess(&ck);
+        let seed = [CK3, &ck[32..]].concat();
+        let raw: Vec<_> = xof(&seed, (6 * 11 * N + 512) * 8)
+            .chunks_exact(8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .filter(|&v| v < Q)
+            .take(6 * 11 * N)
+            .collect();
+        assert_eq!(raw.len(), 6 * 11 * N);
+        let modulus = if cfg!(feature = "joint-mask") {
+            1i128 << 21
+        } else {
+            1i128 << 20
+        };
+        let scaled = matrix(CK3, &ck[32..], 6, 11);
+        for (i, &word) in raw.iter().enumerate() {
+            let factor = if i < 5 * 11 * N { 1 } else { modulus };
+            assert_eq!(
+                scaled[i],
+                (i128::from(word) * factor % i128::from(Q)) as u64
+            );
+        }
+        let packed = pack_r(&bits[..20 * N]);
+        for j in 0..N {
+            let message = (0..20)
+                .rev()
+                .fold(0i128, |value, i| 2 * value + i128::from(bits[i * N + j]));
+            assert_eq!(i128::from(packed[j]), message);
+            let sigma = if cfg!(feature = "joint-mask") && j < 128 {
+                i128::from((d0[j / 8] >> (j % 8)) & 1)
+            } else {
+                0
+            };
+            let mut value = message + (sigma << 20);
+            for (col, poly) in raw[5 * 11 * N..].chunks_exact(N).enumerate() {
+                for (k, &term) in poly.iter().enumerate() {
+                    let r = col * N + (j + N - k) % N;
+                    let sign = i128::from(bits[20 * N + r]) - i128::from(bits[31 * N + r]);
+                    let product = i128::from(term) * sign * modulus;
+                    value += if k > j { -product } else { product };
+                }
+            }
+            let offset = 8 * (5 * N + j);
+            let actual = u64::from_le_bytes(cr[offset..offset + 8].try_into().unwrap());
+            assert_eq!(i128::from(actual), value.rem_euclid(i128::from(Q)));
+        }
+    }
+
+    #[cfg(feature = "packed")]
+    #[test]
+    fn packed_projection_matches_bit_planes() {
+        // In each plus/minus pair the C_x terms cancel. Check the
+        // unsigned message weight of both planes at every coefficient.
+        let statement = vec![0u8; STMT_LEN];
+        let (c, target) = project(&statement, [Q - 1, 0], [1, 0]).unwrap();
+        assert_eq!(target, [0, 0]);
+        let signs = &c[X + H..];
+        for i in 0..10 {
+            let pair = (1u64 << i) + (1u64 << (i + 10));
+            for j in 0..N {
+                let positive = signs[i * N + j];
+                let negative = signs[(i + 10) * N + j];
+                let expected = if j % 2 == 0 { pair } else { Q - pair };
+                assert_eq!(plus(positive, negative), [expected, 0]);
+            }
+        }
+    }
+
+    #[cfg(feature = "joint-mask")]
+    #[test]
+    fn joint_mask_projects_the_public_offset() {
+        // A byte mask is unrestricted, even if its two u64 words exceed Q.
+        let ck = [0x23; 64];
+        let (cr, rar, signs, sigma) = preprocess(&ck);
+        assert_eq!(sigma.len(), 16);
+        let x: [u8; 16] = std::array::from_fn(|i| !sigma[i]);
+        let (statement, witness) =
+            request_online(&x, &xof(&x, H / 8), &ck, &cr, &rar, &signs, &sigma);
+        assert_eq!(&statement[DX_START..], &[0xff; 16]);
+        assert_eq!(witness.len(), 21 * 1024);
+        for mask in [0u8, 0xa5, 0xff] {
+            let mut public = vec![0u8; STMT_LEN];
+            public[DX_START..].fill(mask);
+            let (c, target) = project(&public, [1, 0], [1, 0]).unwrap();
+            let high = 1u64 << 20;
+            let constant = high * u64::from(mask.count_ones()) * 16;
+            assert_eq!(target, [(Q - constant) % Q, 0]);
+            for (i, &w) in c[..128].iter().enumerate() {
+                let sign = (mask >> (i % 8)) & 1;
+                assert_eq!(w, [if sign == 0 { high } else { Q - high }, 0]);
+            }
         }
     }
 
@@ -664,10 +874,14 @@ mod tests {
     fn split_request_layout() {
         let ck = [0x58u8; 64];
         let (cr, rar, prebits, d0) = preprocess(&ck);
-        assert_eq!(
-            (cr.len(), rar.len(), prebits.len()),
-            (102_400, 20_480, 52_224)
-        );
+        let expected = if cfg!(feature = "joint-mask") {
+            (24_576, 20_480, 21_504, 16)
+        } else if cfg!(feature = "packed") {
+            (24_576, 20_480, 32_768, 24_576)
+        } else {
+            (102_400, 20_480, 52_224, 24_576)
+        };
+        assert_eq!((cr.len(), rar.len(), prebits.len(), d0.len()), expected);
         let x = [0x3bu8; 16];
         let shake = xof(&x, H / 8);
         let (stmt, bits) = request_online(&x, &shake, &ck, &cr, &rar, &prebits, &d0);
@@ -745,8 +959,14 @@ mod tests {
         let x = [0xadu8; 16];
         let shake = xof(&x, H / 8);
         let (s, suffix) = make(&x, &shake);
-        assert_eq!(s.len(), 147520);
-        assert_eq!(suffix.len(), 52224);
+        let expected = if cfg!(feature = "joint-mask") {
+            (45_136, 21_504)
+        } else if cfg!(feature = "packed") {
+            (69_696, 32_768)
+        } else {
+            (147_520, 52_224)
+        };
+        assert_eq!((s.len(), suffix.len()), expected);
         let mut bits: Vec<_> = x
             .iter()
             .chain(&shake)
@@ -767,8 +987,7 @@ mod tests {
             assert!(plus(actual, c[0]) != t);
         }
         let mut invalid = s.clone();
-        let start = invalid.len() - 8;
-        invalid[start..].copy_from_slice(&Q.to_le_bytes());
+        invalid[RING_END - 8..RING_END].copy_from_slice(&Q.to_le_bytes());
         assert!(project(&invalid, [1, 1], gamma).is_err());
         assert!(project(&s[1..], [1, 1], gamma).is_err());
         assert!(project(&s, [1, 1], [Q, 0]).is_err());

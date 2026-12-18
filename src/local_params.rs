@@ -1,6 +1,8 @@
 //! Local public parameters for one slot. Only the ordinary offline commands
 //! write this file. Never accept a cache supplied by another party.
-use super::{matrix, server::CK2, CK1, CK3, N, VR};
+#[cfg(not(feature = "joint-mask"))]
+use super::CK1;
+use super::{matrix, server::CK2, CK3, CK3_COLS, CK3_ROWS, CR_BYTES, N, VR};
 
 use std::{
     cell::RefCell,
@@ -10,8 +12,15 @@ use std::{
     path::Path,
     time::Instant,
 };
-const LAYOUT: [(&[u8], usize, usize); 4] =
-    [(CK1, 6, 11), (CK3, 25, 30), (CK2, 15, 20), (VR, 5, 10)];
+// Joint-mask never evaluates a separate commitment to x.
+const SEGMENTS: usize = if cfg!(feature = "joint-mask") { 3 } else { 4 };
+const LAYOUT: [(&[u8], usize, usize); SEGMENTS] = [
+    #[cfg(not(feature = "joint-mask"))]
+    (CK1, 6, 11),
+    (CK3, CK3_ROWS, CK3_COLS),
+    (CK2, 15, 20),
+    (VR, 5, 10),
+];
 thread_local! {static INPUT:RefCell<Option<File>>=const {RefCell::new(None)};}
 fn stamp(tag: &[u8], seed: &[u8], bytes: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -23,7 +32,7 @@ fn stamp(tag: &[u8], seed: &[u8], bytes: &[u8]) -> [u8; 32] {
 }
 
 pub(crate) fn save(path: &Path, setup: &[u8; 96], cr: &[u8]) -> io::Result<()> {
-    if cr.len() != 25 * N * 8 {
+    if cr.len() != CR_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid slot length",
@@ -37,11 +46,14 @@ pub(crate) fn save(path: &Path, setup: &[u8; 96], cr: &[u8]) -> io::Result<()> {
         .mode(0o600)
         .open(path)?;
     io_time += start.elapsed();
-    for ((tag, rows, cols), seed) in
-        LAYOUT
-            .into_iter()
-            .zip([&setup[..32], &setup[32..64], &setup[64..], cr])
-    {
+    let seeds: [&[u8]; SEGMENTS] = [
+        #[cfg(not(feature = "joint-mask"))]
+        &setup[..32],
+        &setup[32..64],
+        &setup[64..],
+        cr,
+    ];
+    for ((tag, rows, cols), seed) in LAYOUT.into_iter().zip(seeds) {
         let v = matrix(tag, seed, rows, cols);
         // SAFETY: u64 has no padding, all bytes are initialized, and the
         // borrow ends before v is dropped. Files are machine-local.
@@ -122,23 +134,36 @@ fn public_cache_data_binding() {
         "qfrs-check-{:x}",
         u128::from_le_bytes(crate::random(16).try_into().unwrap())
     ));
-    let setup = [17u8; 96];
-    let cr = vec![33; 25 * N * 8];
+    let setup: [u8; 96] = std::array::from_fn(|i| i as u8);
+    let cr = vec![33; CR_BYTES];
     save(&temp, &setup, &cr).unwrap();
     assert!(save(&temp, &setup, &cr).is_err());
     open(&temp).unwrap();
+    let (first, rows, cols) = LAYOUT[0];
+    let seed = if cfg!(feature = "joint-mask") {
+        &setup[32..64]
+    } else {
+        &setup[..32]
+    };
     assert_eq!(
-        fetch(CK1, &setup[..32], 6, 11).unwrap(),
-        super::expand_matrix(CK1, &setup[..32], 6, 11)
+        fetch(first, seed, rows, cols).unwrap(),
+        super::expand_matrix(first, seed, rows, cols)
     );
-    assert!(fetch(CK1, &[9; 32], 6, 11).is_none());
+    assert!(fetch(first, &[9; 32], rows, cols).is_none());
+    assert_eq!(
+        fetch(CK3, &setup[32..64], CK3_ROWS, CK3_COLS).unwrap(),
+        super::expand_matrix(CK3, &setup[32..64], CK3_ROWS, CK3_COLS)
+    );
+    assert!(fetch(CK2, &setup[64..], 15, 20).is_some());
+    #[cfg(feature = "joint-mask")]
+    assert!(fetch(super::CK1, &setup[..32], 6, 11).is_none());
     assert!(fetch(VR, &cr, 5, 10).is_some());
     assert!(fetch(VR, &vec![42; cr.len()], 5, 10).is_none());
     let mut f = OpenOptions::new().write(true).open(&temp).unwrap();
     f.seek(SeekFrom::Start(32)).unwrap();
-    let x = matrix(CK1, &setup[..32], 6, 11)[0];
+    let x = matrix(first, seed, rows, cols)[0];
     f.write_all(&(x ^ 1).to_ne_bytes()).unwrap();
-    assert!(fetch(CK1, &setup[..32], 6, 11).is_none());
+    assert!(fetch(first, seed, rows, cols).is_none());
     f.set_len(17).unwrap();
     assert!(open(&temp).is_err());
     INPUT.set(None);
