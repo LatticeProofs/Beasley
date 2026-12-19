@@ -5,42 +5,57 @@ from pathlib import Path
 
 # Isolated Python excludes the script directory. Add only this trusted directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import CLI, OTHER, PK, Q, RING, check, flip, ledger, noncanonical, slot
+from common import (
+    CLI, CLIENT_PENDING, CR, CX, DX, HEAD, JOINT, ONLINE, OTHER, PK, PREP, PREQ,
+    Q, RING, SERVER_PENDING, check, flip, ledger, noncanonical, slot,
+)
 
 
 def offline(cli, suffix):
     client, preq, prep = "client" + suffix, "preq" + suffix, "prep" + suffix
     cli.accept("pre-client", "setup", PK, client, preq)
-    cr = Path(preq).read_bytes()
-    check(len(cr) == 125952, "incorrect pre-client packet length")
-    # The coefficient masks for the x block must never appear in the offline packet.
+    packet = Path(preq).read_bytes()
+    check(len(packet) == PREQ, "incorrect pre-client packet length")
     local = (Path(client) / "pending").read_bytes()
-    d0 = local[30 * RING:36 * RING]
-    check(len(local) == 154016, "client slot size")
-    check(cr == local[:25 * RING] + d0[:5 * RING] + d0[5 * RING + 1024:], "public fragment")
-    check(d0[5 * RING:5 * RING + 1024] not in cr, "offline input mask disclosure")
+    check(len(local) == CLIENT_PENDING, "client slot size")
+    d0 = local[CR + CX:CR + CX + DX]
+    mask = d0[HEAD:HEAD + ONLINE]
+    check(packet == local[:CR] + d0[:HEAD] + d0[HEAD + ONLINE:], "public fragment")
+    check(mask not in packet, "offline input mask disclosure")
+    if JOINT and not suffix:
+        # Exercise a valid b with both words larger than q. The harness
+        # chooses x locally and keeps it unchanged for the reblinding test.
+        Path("input").write_bytes(bytes(b ^ 0xff for b in mask))
     cli.accept("pre-server", "setup", "a", preq, prep)
-    check(Path(prep).stat().st_size == 10 * RING, "incorrect pre-server packet length")
-    return slot(cr[:25 * RING])
+    check(Path(prep).stat().st_size == PREP, "incorrect pre-server packet length")
+    return slot(packet[:CR])
 
 
 def online(cli, suffix, j):
     state, req = "state" + suffix, "req" + suffix
     local = (Path("client" + suffix) / "pending").read_bytes()
-    mask = local[35 * RING:35 * RING + 1024]
+    offset = CR + CX + HEAD
+    mask = local[offset:offset + ONLINE]
     raw = Path("input").read_bytes()
     cli.accept("request", "setup", PK, "client" + suffix, "prep" + suffix, "input", state, req)
-    check(len(mask) == 1024 and Path(state).stat().st_size == 168240, "split state layout")
-    expected = bytearray()
-    for i in range(128):
-        value = int.from_bytes(mask[8 * i:8 * i + 8], "little")
-        bit = (raw[i // 8] >> (i % 8)) & 1
-        expected.extend(((value + bit) % Q).to_bytes(8, "little"))
-    check(Path(req).read_bytes()[32 + 5 * RING:32 + 5 * RING + 1024] == expected, "online input mask")
+    check(len(mask) == ONLINE, "online mask length")
+    check(Path(state).stat().st_size == 16 + 1280 + PREQ + PREP + 32, "split state layout")
+    if JOINT:
+        expected = bytes(x ^ y for x, y in zip(mask, raw))
+        if not suffix:
+            check(expected == bytes([255]) * 16, "full-width b")
+    else:
+        expected = bytearray()
+        for i in range(128):
+            value = int.from_bytes(mask[8 * i:8 * i + 8], "little")
+            bit = (raw[i // 8] >> (i % 8)) & 1
+            expected.extend(((value + bit) % Q).to_bytes(8, "little"))
+    packet = Path(req).read_bytes()
+    check(packet[32 + CX:32 + CX + ONLINE] == expected, "online input mask")
     check(not (Path("client" + suffix) / "pending").exists(), "client slot consumption")
-    check(Path(req).read_bytes()[:32] == j, "unexpected request slot id")
+    check(packet[:32] == j, "unexpected request slot id")
     cli.accept("verify-request", "setup", PK, "preq" + suffix, req)
-    return Path(req).read_bytes()
+    return packet
 
 
 def main():
@@ -70,28 +85,39 @@ def main():
         cli.reject("eval input length", "eval", "setup", "a", "bad.input", "bad.out",
                    reason=reason, absent=("bad.out",))
 
-    # A modified public fragment must not allow a second offline reservation.
-    for offset in (25 * RING, 30 * RING, -1):
+    # The joint-mask slot consists solely of c_r. Other layouts also bind
+    # the fixed part of d_x without changing the slot identifier.
+    fragments = () if JOINT else (CR, CR + HEAD, -1)
+    for offset in fragments:
         Path("bad.preq").write_bytes(flip(cr, offset))
-        cli.reject("same c_r with a different d prefix", "pre-server", "setup", "a", "bad.preq", "bad.prep",
-                   reason=b"replayed c_r", absent=("bad.prep",))
-    for bad in [cr[:25 * RING], noncanonical(cr, 25 * RING)]:
-        Path("bad.preq").write_bytes(bad)
-        cli.reject("legacy or noncanonical prefix", "pre-server", "setup", "a", "bad.preq", "bad.prep",
-                   reason=b"noncanonical ring payload", absent=("bad.prep",))
+        cli.reject("same c_r with a different d prefix", "pre-server", "setup", "a",
+                   "bad.preq", "bad.prep", reason=b"replayed c_r", absent=("bad.prep",))
+    if not JOINT:
+        for bad in (cr[:CR], noncanonical(cr, CR)):
+            Path("bad.preq").write_bytes(bad)
+            cli.reject("legacy or noncanonical prefix", "pre-server", "setup", "a",
+                       "bad.preq", "bad.prep", reason=b"noncanonical ring payload",
+                       absent=("bad.prep",))
     req = online(cli, "", j)
-    for offset in (25 * RING, 30 * RING, -1):
+    for offset in fragments:
         Path("bad.preq").write_bytes(flip(cr, offset))
         cli.reject("modified d fragment", "verify-request", "setup", PK, "bad.preq", "req")
-    Path("noncanonical.req").write_bytes(noncanonical(req, 32 + 5 * RING))
-    cli.reject("noncanonical online d", "verify-request", "setup", PK, "preq", "noncanonical.req")
+    if JOINT:
+        Path("tampered.req").write_bytes(flip(req, 32 + CX))
+        cli.reject("server accepted altered b", "blind-eval", "setup", "a",
+                   "tampered.req", "bad.resp", absent=("bad.resp",))
+    else:
+        Path("noncanonical.req").write_bytes(noncanonical(req, 32 + CX))
+        cli.reject("noncanonical online d", "verify-request", "setup", PK, "preq", "noncanonical.req")
     ledger(pending=(j, j2))
 
     # An offline tag binds the validated keys, both errors and both offline packets.
     pending = Path("a/slots") / j.hex() / "pending"
-    check(pending.stat().st_size == 172768, "private pending size")
-    for file, offsets in [(Path("a/secret.bin"), [0, 128, -1]),
-                          (pending, [0, 102400, 122880, 125951, 125952, 166912, 171392, -33, -1])]:
+    check(pending.stat().st_size == SERVER_PENDING, "private pending size")
+    boundaries = [RING, CR - RING] if JOINT else [CR, CR + HEAD]
+    offsets_pending = [0, *boundaries, PREQ - 1, PREQ, PREQ + PREP,
+                       PREQ + PREP + 4480, -33, -1]
+    for file, offsets in [(Path("a/secret.bin"), [0, 128, -1]), (pending, offsets_pending)]:
         original = file.read_bytes()
         try:
             for offset in offsets:
@@ -99,7 +125,7 @@ def main():
                 cli.reject("altered private input", "blind-eval", "setup", "a", "req",
                            "bad.resp", absent=("bad.resp",))
             if file == pending:
-                file.write_bytes(original[:149216])
+                file.write_bytes(original[:CR + PREP + 5856] if not JOINT else original[:-32])
                 cli.reject("old pending length", "blind-eval", "setup", "a", "req",
                            "bad.resp", absent=("bad.resp",))
         finally:
@@ -147,6 +173,7 @@ def main():
     cli.accept("verify", "setup", PK, "preq", "prep", "req", "resp")
     cli.accept("finalize", "setup", PK, "state", "req", "resp", "out")
     direct = cli.check_eval()
+    cli.cross_check()
     cli.reject("verifier accepted bad request", "verify", "setup", PK, "preq", "prep", "bad.req", "resp")
     for bad in (v[:-1], v + b"\x00", noncanonical(v), flip(v, 0)):
         Path("bad.prep").write_bytes(bad)

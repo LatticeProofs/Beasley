@@ -63,11 +63,46 @@ impl Role {
         }
     }
 
-    /// Each layer with n variables needs two masked coefficients per round.
-    /// The product trees grow from one variable to the full tree depth.
+    /// The server always has a standalone tree. In a joint client proof
+    /// pair the first H Keccak reductions with tree layers 1 through H.
+    pub(super) const fn paired_layers(self) -> usize {
+        if cfg!(feature = "joint-gkr") && matches!(self, Self::Client) {
+            self.depth()
+        } else {
+            0
+        }
+    }
+
+    pub(super) const fn terminal_checks(self) -> usize {
+        self.keccak_layers() + self.depth() - self.paired_layers()
+    }
+
+    /// Number of first block rounds with a common equality factor. This
+    /// excludes the selector, which is always the last active tree axis.
+    pub(super) const fn shared_prefix(depth: usize) -> usize {
+        if !cfg!(feature = "aligned") {
+            0
+        } else if depth > 8 {
+            8
+        } else {
+            depth - 1
+        }
+    }
+
+    /// Each ordinary round has two masked messages. A paired active
+    /// round needs only one extra message, or none for a shared factor.
     const fn coefficient_count(self) -> usize {
-        let tree_rounds = self.depth() * (self.depth() + 1) / 2;
-        2 * (self.keccak_layers() * CHI_ROUNDS + tree_rounds)
+        let mut count = 2 * self.keccak_layers() * CHI_ROUNDS;
+        let mut depth = 1;
+        while depth <= self.depth() {
+            count += if depth <= self.paired_layers() {
+                depth - Self::shared_prefix(depth)
+            } else {
+                2 * depth
+            };
+            depth += 1;
+        }
+        count
     }
 
     pub(super) const fn pads(self) -> usize {

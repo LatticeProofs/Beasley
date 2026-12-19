@@ -45,7 +45,7 @@ pub(super) fn parse(role: Role, bytes: &[u8], geom: &PolygeroGeometry, f: &F) ->
     if !bytes.starts_with(COMPACT) {
         return Err(bad());
     }
-    let mut data = checked_body(bytes, COMPACT.len(), fixed, CONFIG.t, CONFIG.n)?;
+    let mut data = checked_body(bytes, COMPACT.len(), fixed, geom.t, geom.n)?;
     let root = PolygeroCommitment {
         root: Digest {
             data: take(&mut data)?,
@@ -66,8 +66,8 @@ pub(super) fn parse(role: Role, bytes: &[u8], geom: &PolygeroGeometry, f: &F) ->
     };
     let opening = JointPolygeroProof::<Body>::read::<Error>(
         &mut data,
-        CONFIG.t,
-        CONFIG.n,
+        geom.t,
+        geom.n,
         |s| {
             let h = (0..k + geom.s).map(|_| elt(s)).collect::<Result<_>>()?;
             // A degree < 2k polynomial is fixed by 2k distinct samples.
@@ -163,8 +163,8 @@ pub(super) fn encode(role: Role, p: &Parsed, geom: &PolygeroGeometry, f: &F) -> 
     }
     p.opening.write_to_buf::<Error>(
         &mut buf,
-        CONFIG.t,
-        CONFIG.n,
+        geom.t,
+        geom.n,
         |b, s| b.0.write_response(s, geom, f),
         |b, s| b.0.write_rows(s, geom, f),
     )?;

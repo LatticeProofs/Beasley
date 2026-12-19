@@ -18,6 +18,12 @@ prover = ["_role"]
 verifier = ["_role"]
 _role = []
 mds = []
+# Experimental protocol profiles. The default remains compatible with main.
+packed = []
+joint-mask = ["packed"]
+tuned = []
+joint-gkr = []
+aligned = ["joint-gkr"]
 
 [dependencies]
 blake3 = "1.8"

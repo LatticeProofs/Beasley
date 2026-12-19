@@ -9,23 +9,48 @@ revision=fde2947ad7d3b9a7ea603711da63739faf26ae21
 
 usage() {
     cat <<'HELP'
-Usage: bash run.sh [--mds] COMMAND [OPTIONS]
+Usage: bash run.sh [--mds] [--packed|--joint-mask] [--tuned] [--joint-gkr|--aligned] COMMAND [OPTIONS]
   build                  Build the release executable
   demo [--merged]        Verify a fresh transcript and compare with direct Eval
   test                   Run component tests and both protocol suites
   bench --out DIR [--cpu N] [--cold] [--merged] [--warmup N] [--samples N]
 Defaults: SHAKE96 mapping, split exchange, resident workers, demo command.
+Experimental switches go before COMMAND. Use disposable keys, fresh slots and
+the same profile for every role. See ACCEPTANCE.md for security limitations.
 HELP
 }
 
 # Validate before downloading or building. A misspelled mode must never
 # silently select a different exchange.
-features=()
-export QFRS_MAP=shake96
-if [[ ${1:-} == --mds ]]; then
+export QFRS_MAP=shake96 QFRS_LAYOUT=original QFRS_TUNED=0 QFRS_GKR=separate
+while (( $# )); do
+    case "$1" in
+        --mds) QFRS_MAP=mds ;;
+        --packed|--joint-mask)
+            [[ $QFRS_LAYOUT == original ]] || { usage >&2; exit 2; }
+            QFRS_LAYOUT=${1#--} ;;
+        --tuned) QFRS_TUNED=1 ;;
+        --joint-gkr|--aligned)
+            [[ $QFRS_GKR == separate ]] || { usage >&2; exit 2; }
+            QFRS_GKR=${1#--} ;;
+        *) break ;;
+    esac
     shift
-    features=(--features mds)
-    export QFRS_MAP=mds
+done
+features=()
+profile=$QFRS_MAP
+if [[ $QFRS_MAP == mds ]]; then features+=(--features mds); fi
+if [[ $QFRS_LAYOUT != original ]]; then
+    features+=(--features "$QFRS_LAYOUT")
+    profile+="-$QFRS_LAYOUT"
+fi
+if [[ $QFRS_TUNED == 1 ]]; then
+    features+=(--features tuned)
+    profile+="-tuned"
+fi
+if [[ $QFRS_GKR != separate ]]; then
+    features+=(--features "$QFRS_GKR")
+    profile+="-$QFRS_GKR"
 fi
 action=${1:-demo}
 if (( $# )); then shift; fi
@@ -71,7 +96,7 @@ prepare_longfellow() (
     fi
 )
 
-export CARGO_TARGET_DIR="$base/build/target-$QFRS_MAP"
+export CARGO_TARGET_DIR="$base/build/target-$profile"
 export QFRS_BIN="$CARGO_TARGET_DIR/release/beasley-qfrs"
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
 # Local glibc settings let the short-lived workers reuse large buffers.

@@ -60,14 +60,56 @@ type Res<T> = Result<T, String>;
 /// Two commitment seeds followed by the reconstructed C_x, c_r and d_x.
 pub const STATEMENT_BYTES: usize = lattice::STMT_LEN;
 
-// Changing geometry changes both proof domains. Keep the encoder, CLI tests
-// and byte accounting in sync and reassess security before changing it.
-const CONFIG: PolygeroConfig = PolygeroConfig {
-    k: 349,
-    s: 12,
-    n: 2443,
-    t: 84,
+// Keep the slot namespace independent of proof optimizations. Switching a
+// proof codec or PCS width must not give a second use of the same opening.
+const LAYOUT_DOMAIN: &[u8] = if cfg!(feature = "joint-mask") {
+    b"P21/"
+} else if cfg!(feature = "packed") {
+    b"P20/"
+} else {
+    b""
 };
+
+impl Role {
+    // Fixed profiles, never read from an untrusted message. The size model
+    // includes two masked fingerprints and the expected Merkle frontier.
+    fn config(self) -> PolygeroConfig {
+        if !cfg!(feature = "tuned") {
+            return PolygeroConfig {
+                k: 349,
+                s: 12,
+                n: 2443,
+                t: 84,
+            };
+        }
+        // See scripts/check_profiles.py. Each triple passes the upstream
+        // rank, opening and second-moment inequalities for 50 queries.
+        // Rows: original, packed, joint-mask. Columns: separate, joint, aligned.
+        let (k, s, n) = if self == Self::Server {
+            (169, 12, 6159)
+        } else {
+            let layout =
+                usize::from(cfg!(feature = "packed")) + usize::from(cfg!(feature = "joint-mask"));
+            let gkr =
+                usize::from(cfg!(feature = "joint-gkr")) + usize::from(cfg!(feature = "aligned"));
+            let profiles = if cfg!(feature = "mds") {
+                [
+                    [(278, 16, 10469), (282, 16, 10617), (275, 16, 10359)],
+                    [(269, 16, 10138), (272, 16, 10248), (280, 16, 10543)],
+                    [(264, 15, 9880), (281, 16, 10580), (260, 15, 9733)],
+                ]
+            } else {
+                [
+                    [(306, 18, 11647), (296, 17, 11205), (303, 18, 11537)],
+                    [(298, 17, 11279), (301, 18, 11463), (295, 17, 11169)],
+                    [(293, 17, 11095), (296, 17, 11205), (290, 17, 10985)],
+                ]
+            };
+            profiles[layout][gkr]
+        };
+        PolygeroConfig { k, s, n, t: 50 }
+    }
+}
 
 // The "split" prefix is part of the existing mapping identifiers. The merged
 // schedule adds a distinct outer prefix in session(). Keep these bytes stable.
@@ -147,7 +189,7 @@ enum Flow {
 }
 
 fn session(statement: &[u8], role: Role, flow: Flow) -> Transcript {
-    struct Instance<'a>(ZkStatement<'a>);
+    struct Instance<'a>(ZkStatement<'a>, Role);
     impl<'a> Statement for Instance<'a> {
         type Identity = ZkStatement<'a>;
         fn identity(&self) -> &Self::Identity {
@@ -155,18 +197,26 @@ fn session(statement: &[u8], role: Role, flow: Flow) -> Transcript {
         }
 
         fn write(&self, h: &mut Header<'_>) {
-            super::write_joint_geometry(h, CONFIG);
+            super::write_joint_geometry(h, self.1.config());
         }
     }
     let mut ctx = match flow {
         Flow::Split => DOMAIN.to_vec(),
         Flow::Merged => [b"BQFRS/one-exchange/v1\0".as_slice(), DOMAIN].concat(),
     };
+    ctx.extend_from_slice(LAYOUT_DOMAIN);
+    // Bind the client proof schedule to both proofs, even though the
+    // server's arithmetic relation is identical across the three schedules.
+    if cfg!(feature = "aligned") {
+        ctx.extend_from_slice(b"/joint-gkr/selector-last/aligned/v1\0");
+    } else if cfg!(feature = "joint-gkr") {
+        ctx.extend_from_slice(b"/joint-gkr/selector-last/cubic/v1\0");
+    }
     for v in [role as usize, role.bits(), role.pads(), role.messages()] {
         ctx.extend_from_slice(&(v as u64).to_le_bytes());
     }
     ctx.extend_from_slice(statement);
-    Transcript::new(&Instance(ZkStatement { context: &ctx }))
+    Transcript::new(&Instance(ZkStatement { context: &ctx }, role))
 }
 
 // One GF element per frontend message. Context and the fixed replay schedule
@@ -272,7 +322,7 @@ fn prove_core(public: &[u8], role: Role, secret: &Secret, flow: Flow) -> Res<(Ve
     let backend = packing::setup(role)?;
     let f = backend.parameters.field();
     let d = BinaryInterpolatorFactory::full_field(f);
-    let param = prepare_parameter(backend.layout.witness_count, CONFIG, &d)?;
+    let param = prepare_parameter(backend.layout.witness_count, role.config(), &d)?;
     let geom = param.geometry().clone();
     let field = Field::new(param, &d)?;
     let joint = JointParam::new((field, ()))?;
@@ -323,7 +373,7 @@ fn verify_core(public: &[u8], role: Role, bytes: &[u8], flow: Flow) -> Res<Timin
     let backend = packing::setup(role)?;
     let f = backend.parameters.field();
     let d = BinaryInterpolatorFactory::full_field(f);
-    let param = prepare_parameter(backend.layout.witness_count, CONFIG, &d)?;
+    let param = prepare_parameter(backend.layout.witness_count, role.config(), &d)?;
     let geom = param.geometry();
     let proof = wire::parse(role, bytes, &geom, f).map_err(|e| e.to_string())?;
     let joint = JointParam::new((Field::new(param, &d)?, ()))?;

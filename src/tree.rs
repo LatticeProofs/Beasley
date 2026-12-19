@@ -10,8 +10,10 @@
 use crate::mul;
 use std::sync::OnceLock;
 
-pub const L: usize = 128 + super::keccak::OUT * 8 + 52_224;
-pub const H: usize = if cfg!(feature = "mds") { 18 } else { 19 };
+pub const L: usize = 128 + super::keccak::OUT * 8 + super::lattice::SUFFIX;
+// The active bits determine the depth. The assertion below also checks
+// that the same tree has room for its masked quotient.
+pub const H: usize = L.next_power_of_two().ilog2() as usize;
 pub const N: usize = 1 << H;
 pub const Q: u64 = 0xffff_ffff_0000_0001;
 const ORDER: u128 = u128::MAX;

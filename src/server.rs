@@ -42,7 +42,7 @@ fn check_request(pk: &[u8], request: &[u8]) -> Result<(), String> {
     check_pk(pk)?;
     if request.len() != STMT_LEN
         || request[..CK_BYTES] != pk[..CK_BYTES]
-        || words(&request[CK_BYTES..]).any(|v| v >= Q)
+        || words(&request[CK_BYTES..RING_END]).any(|v| v >= Q)
     {
         return Err("request encoding or commitment key mismatch".into());
     }
@@ -236,6 +236,7 @@ pub(crate) fn slot_tag(sk: &[u8], pk: &[u8], data: &[u8]) -> Result<[u8; 32], St
         b"BQFRS/server-pending/v3\0".as_slice()
     };
     let key = Sha256::new()
+        .chain_update(super::super::LAYOUT_DOMAIN)
         .chain_update(domain)
         .chain_update(pk)
         .chain_update(sk)
@@ -571,7 +572,7 @@ mod tests {
         assert_eq!(sk.len(), 3216);
         let ck: &[u8; 64] = pk[..64].try_into().unwrap();
         let (cr, rar, prebits, d0) = super::super::preprocess(ck);
-        assert_eq!(cr.len(), 102400);
+        assert_eq!(cr.len(), CR_BYTES);
         let (v, ebits) = super::preprocess(&sk, &pk, &cr).unwrap();
         assert_eq!(v.len(), 40960);
         assert_eq!(ebits.len(), 46592);
