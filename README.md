@@ -6,6 +6,18 @@ Beasley is a Rust research implementation of a lattice-based verifiable obliviou
 
 [Communication experiments and acceptance](ACCEPTANCE.md) · [Default protocol](PROTOCOL.md) · [Code guide](DEVELOPMENT.md) · [Earlier baseline](BENCHMARK.md)
 
+## HashPRG experiment
+
+[Single-core benchmark and protocol notes](HASHPRG.md) · [360 samples](benchmark/hash-prg-samples.csv) · [Medians, means and p95](benchmark/hash-prg-summary.csv)
+
+With `--joint-mask --tuned --aligned` in split mode, the client proof took **20.865 ms to prove and 10.170 ms to verify** and occupied **47,952 bytes** at the median. The matching SHAKE96 measurements on the original commit were 76.364 ms, 23.842 ms and 61,616 bytes. These figures exclude witness preparation and the request payload. The custom MLWE map is experimental. Its 128-bit quantum security target remains unverified.
+
+```bash
+bash run.sh --hash-prg --joint-mask --tuned --aligned demo
+bash run.sh --hash-prg --joint-mask --tuned --aligned demo --merged
+bash run.sh --hash-prg --joint-mask --tuned --aligned test
+```
+
 ## Try the smaller proofs
 
 The `communication-optimizations` branch keeps the original defaults. To run all five optimizations, choose one of the following examples. The [acceptance report](ACCEPTANCE.md) explains the new payloads, 50-query PCS parameters, paired sumcheck, single-core timings and proof sizes for both mappings. These experiments still require security review.
@@ -44,10 +56,12 @@ The launcher builds a release binary and runs both parties in private temporary 
 | `bash run.sh demo --merged` | SHAKE96 | One online |
 | `bash run.sh --mds demo` | SHAKE256 + Cauchy MDS | One offline and one online |
 | `bash run.sh --mds demo --merged` | SHAKE256 + Cauchy MDS | One online |
+| `bash run.sh --hash-prg demo` | SHAKE256 + CBD2 + public ring matrix | One offline and one online |
+| `bash run.sh --hash-prg demo --merged` | SHAKE256 + CBD2 + public ring matrix | One online |
 
 Use **split** when the parties can prepare single-use slots before the input arrives. Use **merged** to run on demand without offline files. The schedules share a replay ledger per key and mapping, and use distinct transcript domains.
 
-Put `--mds` **before** the command to change the message map. Changing maps generally changes tokens for the same key and input. Always use the same mapping on the client, server and verifier. The default remains SHAKE96. Put `--merged` **after** the command to change only the schedule.
+Select `--mds` or `--hash-prg` **before** the command to change the message map. Changing maps generally changes tokens for the same key and input. Always use the same mapping on the client, server and verifier. The default remains SHAKE96. Put `--merged` **after** the command to change only the schedule.
 
 ## Build and test
 
