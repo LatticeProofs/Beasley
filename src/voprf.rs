@@ -15,17 +15,23 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
 };
-const SLOT_DOMAIN: &[u8] = if cfg!(feature = "mds") {
+const SLOT_DOMAIN: &[u8] = if cfg!(feature = "hash-prg") {
+    b"BQFRS/HashPRG-v1/split-slot/v1"
+} else if cfg!(feature = "mds") {
     b"BQFRS/MDS/split-slot/v1"
 } else {
     b"BQFRS/split-slot/v1"
 };
-const PENDING_DOMAIN: &[u8] = if cfg!(feature = "mds") {
+const PENDING_DOMAIN: &[u8] = if cfg!(feature = "hash-prg") {
+    b"BQFRS/HashPRG-v1/pending/v2"
+} else if cfg!(feature = "mds") {
     b"BQFRS/MDS/pending/v2"
 } else {
     b"BQFRS/pending/v2"
 };
-const STATE_DOMAIN: &[u8] = if cfg!(feature = "mds") {
+const STATE_DOMAIN: &[u8] = if cfg!(feature = "hash-prg") {
+    b"BQFRS/HashPRG-v1/split-client-state/v2"
+} else if cfg!(feature = "mds") {
     b"BQFRS/MDS/split-client-state/v2"
 } else {
     b"BQFRS/split-client-state/v2"

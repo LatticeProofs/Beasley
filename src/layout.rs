@@ -11,7 +11,8 @@ pub(super) const INPUT_BITS: usize = 16 * 8;
 const RATE_BITS: usize = keccak::RATE * 8;
 pub(super) const STATE_BITS: usize = 25 * 64;
 pub(super) const ALL_STATE_BITS: usize = keccak::BLOCKS * STATE_BITS;
-pub(super) const CHI_ROUNDS: usize = 8 + 11; // block variables, then wires
+pub(super) const CHI_ROUNDS: usize = keccak::BLOCK_ROUNDS + 11;
+const _: () = assert!(tree::H <= CHI_ROUNDS);
 const SHAKE_BITS: usize = keccak::OUT * 8;
 const SERVER_DEPTH: usize = 17;
 const SERVER_ACTIVE: usize = lattice::server::WITNESS;
@@ -82,8 +83,8 @@ impl Role {
     pub(super) const fn shared_prefix(depth: usize) -> usize {
         if !cfg!(feature = "aligned") {
             0
-        } else if depth > 8 {
-            8
+        } else if depth > keccak::BLOCK_ROUNDS {
+            keccak::BLOCK_ROUNDS
         } else {
             depth - 1
         }

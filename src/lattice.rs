@@ -83,6 +83,7 @@ const CK3: &[u8] = b"Beasley-QFRS-v1/ck3\0";
 const CK3: &[u8] = b"Beasley-QFRS-v1/ck3-packed-20\0";
 #[cfg(feature = "joint-mask")]
 const CK3: &[u8] = b"Beasley-QFRS-v1/ck3-joint-mask-21\0";
+const HASH_A: &[u8] = b"Beasley-QFRS-v1/HashPRG-CBD2/A\0";
 const VR: &[u8] = b"Beasley-QFRS-v1/Vr\0";
 type E = [u64; 2]; // a + bu with u^2 = 7
 
@@ -142,7 +143,7 @@ fn times([a, b]: E, [c, d]: E) -> E {
     [add(mul(a, c), mul(7, mul(b, d))), add(mul(a, d), mul(b, c))]
 }
 
-#[cfg(not(feature = "mds"))]
+#[cfg(not(any(feature = "mds", feature = "hash-prg")))]
 fn map_words(shake: &[u8]) -> Vec<u64> {
     assert_eq!(shake.len(), H / 8);
     shake
@@ -154,6 +155,17 @@ fn map_words(shake: &[u8]) -> Vec<u64> {
         })
         .collect()
 }
+
+#[cfg(not(feature = "hash-prg"))]
+fn hash_words(shake: &[u8], _seed: &[u8]) -> Vec<u64> {
+    map_words(shake)
+}
+
+#[cfg(feature = "hash-prg")]
+#[path = "hash_prg.rs"]
+mod hash_prg;
+#[cfg(feature = "hash-prg")]
+use hash_prg::hash_words;
 
 // The systematic generator [I | C] is over Goldilocks. C[i,j] has
 // denominator i-(2560+j). Batch invert its 2566 distinct denominators.
@@ -224,7 +236,7 @@ thread_local! {
     static PUBLIC: RefCell<Vec<PublicMatrix>> = const { RefCell::new(Vec::new()) };
 }
 fn matrix(tag: &'static [u8], seed: &[u8], rows: usize, cols: usize) -> Rc<Vec<u64>> {
-    assert!(tag == CK1 || tag == CK3 || tag == server::CK2 || tag == VR);
+    assert!(tag == CK1 || tag == CK3 || tag == server::CK2 || tag == VR || tag == HASH_A);
     PUBLIC.with_borrow_mut(|entries| {
         if let Some(entry) = entries.iter().find(|e| e.tag == tag) {
             if entry.seed == seed && entry.rows == rows && entry.cols == cols {
@@ -247,6 +259,8 @@ fn matrix(tag: &'static [u8], seed: &[u8], rows: usize, cols: usize) -> Rc<Vec<u
     })
 }
 pub(super) fn prewarm(setup: &[u8; 96]) {
+    #[cfg(feature = "hash-prg")]
+    matrix(HASH_A, &setup[..32], 5, 5);
     #[cfg(not(feature = "joint-mask"))]
     matrix(CK1, &setup[..32], 6, 11);
     matrix(CK3, &setup[32..64], CK3_ROWS, CK3_COLS);
@@ -289,7 +303,8 @@ fn expand_matrix(tag: &[u8], seed: &[u8], rows: usize, cols: usize) -> Vec<u64> 
     let mut request = count + 16;
     let mut out = Vec::with_capacity(count);
     loop {
-        let bytes = if tag == CK1 || tag == CK3 || tag == server::CK2 || tag == VR {
+        let bytes = if tag == CK1 || tag == CK3 || tag == server::CK2 || tag == VR || tag == HASH_A
+        {
             public_xof::shake256(&input, 8 * request).unwrap_or_else(|| xof(&input, 8 * request))
         } else {
             xof(&input, 8 * request)
@@ -546,7 +561,7 @@ pub fn request_online(
     assert_eq!(d0.len(), DX_BYTES);
     let mut statement = Vec::with_capacity(STMT_LEN);
     statement.extend_from_slice(ck);
-    for (v, value) in rar.chunks_exact(8).zip(map_words(shake)) {
+    for (v, value) in rar.chunks_exact(8).zip(hash_words(shake, &ck[..32])) {
         let a = u64::from_le_bytes(v.try_into().unwrap());
         debug_assert!(a < Q);
         statement.extend_from_slice(&add(a, value).to_le_bytes());
@@ -643,7 +658,7 @@ pub fn project(statement: &[u8], alpha: E, gamma: E) -> Result<(Vec<E>, E), Stri
             }
         }
     }
-    #[cfg(not(feature = "mds"))]
+    #[cfg(not(any(feature = "mds", feature = "hash-prg")))]
     // Each 96-bit SHAKE chunk maps directly to one residue.
     for (poly, &weight) in c[X..X + H].chunks_exact_mut(96 * N).zip(&weights[..5]) {
         for (digits, &a) in poly.chunks_exact_mut(96).zip(&powers) {
@@ -657,6 +672,15 @@ pub fn project(statement: &[u8], alpha: E, gamma: E) -> Result<(Vec<E>, E), Stri
     {
         projection::digits(digits, val);
     }
+    #[cfg(feature = "hash-prg")]
+    hash_prg::project_bits(
+        &statement[..32],
+        &weights[..5],
+        &powers,
+        alpha,
+        modulus,
+        &mut c[X..X + H],
+    );
     let suffix = &mut c[X + H..];
     let cr = &statement[CR_START..DX_START];
     adjoint(
@@ -892,7 +916,7 @@ mod tests {
         assert_eq!(&stmt[end..end + cr.len()], cr.as_slice());
         for ((a, h), c) in rar
             .chunks_exact(8)
-            .zip(map_words(&shake))
+            .zip(hash_words(&shake, &ck[..32]))
             .zip(stmt[64..end].chunks_exact(8))
         {
             let expected =
@@ -942,7 +966,7 @@ mod tests {
         assert_eq!(&map_words(&noncanonical)[..2], &[0, u64::MAX - Q]);
     }
 
-    #[cfg(not(feature = "mds"))]
+    #[cfg(not(any(feature = "mds", feature = "hash-prg")))]
     #[test]
     fn chunk96_reference() {
         let raw = xof(&[37; 16], H / 8);

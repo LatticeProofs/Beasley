@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One entry point for both mappings and both exchange schedules.
+# One entry point for all mappings and both exchange schedules.
 set -euo pipefail
 umask 077
 ulimit -c 0
@@ -9,7 +9,7 @@ revision=fde2947ad7d3b9a7ea603711da63739faf26ae21
 
 usage() {
     cat <<'HELP'
-Usage: bash run.sh [--mds] [--packed|--joint-mask] [--tuned] [--joint-gkr|--aligned] COMMAND [OPTIONS]
+Usage: bash run.sh [--mds|--hash-prg] [--packed|--joint-mask] [--tuned] [--joint-gkr|--aligned] COMMAND [OPTIONS]
   build                  Build the release executable
   demo [--merged]        Verify a fresh transcript and compare with direct Eval
   test                   Run component tests and both protocol suites
@@ -25,7 +25,9 @@ HELP
 export QFRS_MAP=shake96 QFRS_LAYOUT=original QFRS_TUNED=0 QFRS_GKR=separate
 while (( $# )); do
     case "$1" in
-        --mds) QFRS_MAP=mds ;;
+        --mds|--hash-prg)
+            [[ $QFRS_MAP == shake96 ]] || { usage >&2; exit 2; }
+            QFRS_MAP=${1#--} ;;
         --packed|--joint-mask)
             [[ $QFRS_LAYOUT == original ]] || { usage >&2; exit 2; }
             QFRS_LAYOUT=${1#--} ;;
@@ -39,7 +41,7 @@ while (( $# )); do
 done
 features=()
 profile=$QFRS_MAP
-if [[ $QFRS_MAP == mds ]]; then features+=(--features mds); fi
+if [[ $QFRS_MAP != shake96 ]]; then features+=(--features "$QFRS_MAP"); fi
 if [[ $QFRS_LAYOUT != original ]]; then
     features+=(--features "$QFRS_LAYOUT")
     profile+="-$QFRS_LAYOUT"

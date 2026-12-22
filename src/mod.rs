@@ -7,6 +7,9 @@
 //! `layout` fixes the witness shape, `gkr` reduces the relation, `packing`
 //! binds it to the binary commitment, and `wire` encodes the sealed proof.
 
+#[cfg(all(feature = "hash-prg", feature = "mds"))]
+compile_error!("choose only one of hash-prg and mds");
+
 mod keccak;
 mod lattice;
 mod layout;
@@ -92,7 +95,13 @@ impl Role {
                 usize::from(cfg!(feature = "packed")) + usize::from(cfg!(feature = "joint-mask"));
             let gkr =
                 usize::from(cfg!(feature = "joint-gkr")) + usize::from(cfg!(feature = "aligned"));
-            let profiles = if cfg!(feature = "mds") {
+            let profiles = if cfg!(feature = "hash-prg") {
+                [
+                    [(211, 12, 7708), (212, 12, 7744), (205, 12, 7486)],
+                    [(205, 12, 7486), (206, 12, 7523), (200, 12, 7302)],
+                    [(197, 12, 7192), (198, 12, 7228), (192, 12, 7007)],
+                ]
+            } else if cfg!(feature = "mds") {
                 [
                     [(278, 16, 10469), (282, 16, 10617), (275, 16, 10359)],
                     [(269, 16, 10138), (272, 16, 10248), (280, 16, 10543)],
@@ -116,7 +125,10 @@ impl Role {
 #[cfg(feature = "mds")]
 const DOMAIN: &[u8] =
     b"Beasley-QFRS/split/R1-R2A/v3-quadratic/Goldilocks512-u2=7/SHAKE256-64-151-CAUCHY2560x7/GF128-87/Polygero-v2";
-#[cfg(not(feature = "mds"))]
+#[cfg(all(feature = "hash-prg", not(feature = "mds")))]
+const DOMAIN: &[u8] =
+    b"Beasley-QFRS/split/R1-R2A/v3-quadratic/Goldilocks512-u2=7/SHAKE256-19-HashPRG-CBD2-v1/GF128-87/Polygero-v2";
+#[cfg(not(any(feature = "mds", feature = "hash-prg")))]
 const DOMAIN: &[u8] =
     b"Beasley-QFRS/split/R1-R2A/v3-quadratic/Goldilocks512-u2=7/SHAKE256-96-226/GF128-87/Polygero-v2";
 impl Role {

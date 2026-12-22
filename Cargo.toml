@@ -18,6 +18,7 @@ prover = ["_role"]
 verifier = ["_role"]
 _role = []
 mds = []
+hash-prg = []
 # Experimental protocol profiles. The default remains compatible with main.
 packed = []
 joint-mask = ["packed"]

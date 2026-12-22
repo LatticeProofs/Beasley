@@ -2,6 +2,7 @@
 //! reconstructed from the public statement and the same Longfellow session.
 //! The verifier path takes no trace. Constants in characteristic two add by XOR.
 use super::*;
+use keccak::BLOCK_ROUNDS;
 #[path = "dense.rs"]
 mod dense;
 #[path = "first.rs"]
@@ -285,7 +286,7 @@ impl Session<'_, '_> {
         } else {
             prev_tree.ok_or("missing tree factors")?.0.len() + 1
         };
-        // Keccak folds the eight block variables before the eleven wires.
+        // Keccak folds the block variables before the eleven wires.
         // The verifier never needs the packed trace or a dense block table.
         let packed = factors.and_then(|(block, wire, round)| {
             self.w.map(|p| (block, wire, p.trace[round].as_slice()))
@@ -297,7 +298,7 @@ impl Session<'_, '_> {
         let mut leading = 1u128;
         use dense::Round;
         if let Some((block, wire, _)) = factors {
-            if block.len() != 8 || wire.len() != 2048 {
+            if block.len() != BLOCK_ROUNDS || wire.len() != 2048 {
                 return Err("Keccak factors".into());
             }
         }
@@ -335,12 +336,12 @@ impl Session<'_, '_> {
                 } else {
                     Round::Equality(previous[step - 1])
                 }
-            } else if step < 8 {
+            } else if step < BLOCK_ROUNDS {
                 Round::Equality(factors.unwrap().0[step])
             } else {
                 Round::Wire
             };
-            let cs = if let Some((block, w, a)) = packed.filter(|_| step < 8) {
+            let cs = if let Some((block, w, a)) = packed.filter(|_| step < BLOCK_ROUNDS) {
                 // Duplicate each trailing weight on both endpoints, making
                 // the existing packed contraction return a quadratic.
                 let ws = simd::tensor(&block[step + 1..], Some(1));
@@ -375,13 +376,13 @@ impl Session<'_, '_> {
                 other.fold(step, factors.unwrap().0, r);
             }
             if let Some((_, w, a)) = packed {
-                if step < 8 {
+                if step < BLOCK_ROUNDS {
                     match step {
                         0 => {}
                         1 => rows = keccak::expand(a, points[0], r),
                         _ => dense::fold(&mut rows, r),
                     }
-                    if step == 7 {
+                    if step + 1 == BLOCK_ROUNDS {
                         if rows.len() != STATE_BITS {
                             return Err("block reduction shape".into());
                         }
@@ -552,13 +553,13 @@ impl Session<'_, '_> {
                 .filter(|state| state.previous.len() < Role::Client.paired_layers());
             let (next, point, a) = self.layer(claim, None, Some((&block, &w, r)), None, partner)?;
             claim = next;
-            let prefix = contract(&b, &point[..8]);
-            let e = eq(&point[8..]);
+            let prefix = contract(&b, &point[..BLOCK_ROUNDS]);
+            let e = eq(&point[BLOCK_ROUNDS..]);
             for (weight, &v) in w.iter_mut().zip(&e) {
                 *weight = mul(*weight, mul(prefix, v));
             }
             w = keccak::transpose_weighted(&e, &w, a);
-            block.copy_from_slice(&point[..8]);
+            block.copy_from_slice(&point[..BLOCK_ROUNDS]);
             b = eq(&block);
         }
         let pad = (INPUT_BITS..STATE_BITS)

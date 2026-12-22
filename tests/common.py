@@ -9,14 +9,16 @@ PK = "a/public.bin"
 OTHER = "b/public.bin"
 Q = 0xFFFFFFFF00000001
 RING = 512 * 8
-MDS = os.environ["QFRS_MAP"] == "mds"
+MAP = os.environ["QFRS_MAP"]
 LAYOUT = os.environ.get("QFRS_LAYOUT", "original")
 TUNED = os.environ.get("QFRS_TUNED", "0") == "1"
 GKR = os.environ.get("QFRS_GKR", "separate")
 GKR_INDEX = ("separate", "joint-gkr", "aligned").index(GKR)
 JOINT = LAYOUT == "joint-mask"
 PREFIX = {"original": b"", "packed": b"P20/", "joint-mask": b"P21/"}[LAYOUT]
-DOMAIN = PREFIX + (b"BQFRS/MDS/" if MDS else b"BQFRS/")
+DOMAIN = PREFIX + {"mds": b"BQFRS/MDS/", "shake96": b"BQFRS/", "hash-prg": b"BQFRS/HashPRG-v1/"}[MAP]
+DEPTH = {"mds": 18, "shake96": 19, "hash-prg": 17 if LAYOUT == "original" else 16}[MAP]
+BLOCK_ROUNDS = {16: 5, 17: 6, 18: 8, 19: 8}[DEPTH]
 CX = 5 * RING
 CR = (25 if LAYOUT == "original" else 6) * RING
 DX = 16 if JOINT else 6 * RING
@@ -30,6 +32,11 @@ SERVER_PENDING = PREQ + PREP + 46_592 // 8 + 32
 # Each tuple is (baseline data rows, tuned k, tuned s, tuned data rows).
 # Columns are separate, joint-gkr, aligned. Only m and the data rows are sent.
 CLIENT_ROWS = {
+    "hash-prg": {
+        "original": ((8, 211, 12, 13), (8, 212, 12, 12), (7, 205, 12, 12)),
+        "packed": ((7, 205, 12, 12), (7, 206, 12, 11), (7, 200, 12, 11)),
+        "joint-mask": ((7, 197, 12, 12), (7, 198, 12, 11), (6, 192, 12, 11)),
+    },
     "shake96": {
         "original": ((19, 306, 18, 19), (18, 296, 17, 19), (18, 303, 18, 18)),
         "packed": ((18, 298, 17, 19), (18, 301, 18, 18), (17, 295, 17, 18)),
@@ -40,8 +47,11 @@ CLIENT_ROWS = {
         "packed": ((15, 269, 16, 17), (14, 272, 16, 16), (13, 280, 16, 15)),
         "joint-mask": ((14, 264, 15, 17), (14, 281, 16, 15), (13, 260, 15, 16)),
     },
-}[os.environ["QFRS_MAP"]][LAYOUT][GKR_INDEX]
-CLIENT_MESSAGES = ((1406, 1235, 1127) if MDS else (1447, 1257, 1141))[GKR_INDEX]
+}[MAP][LAYOUT][GKR_INDEX]
+CLIENT_MESSAGES = {
+    19: (1447, 1257, 1141), 18: (1406, 1235, 1127),
+    17: (1271, 1118, 1037), 16: (1186, 1050, 985),
+}[DEPTH][GKR_INDEX]
 
 
 def check(condition, label):
@@ -82,7 +92,7 @@ def frontend_fields(front, depth, client, merged):
     fields = []
     paired = client and GKR != "separate"
     # In a paired proof the carry precedes the SHAKE claim. R2 is unchanged.
-    otp = front if paired or not client else front + 16 * (1 + 24 * 42)
+    otp = front if paired or not client else front + 16 * (1 + 24 * (2 * BLOCK_ROUNDS + 26))
     pos = front
     if client:
         claim = front + 16 if paired else front
@@ -92,18 +102,18 @@ def frontend_fields(front, depth, client, merged):
             fields.append(("masked Keccak GKR", pos))
         for layer in range(1, 25):
             j = layer if paired and layer <= depth else 0
-            shared = min(8, j - 1) if j and GKR == "aligned" else 0
+            shared = min(BLOCK_ROUNDS, j - 1) if j and GKR == "aligned" else 0
             # Each of the first j rounds uses three words unless it is
             # aligned. The remaining chi-only rounds each have two words.
             starts = []
-            for r in range(19):
+            for r in range(BLOCK_ROUNDS + 11):
                 starts.append(pos)
                 pos += 16 * (3 if shared <= r < j else 2)
             if merged:
                 fields.append((f"chi {layer} first coefficient", starts[0]))
             fields.extend([
                 (f"chi {layer} first pair", starts[0] + 16),
-                (f"chi {layer} block boundary", starts[8] + 16),
+                (f"chi {layer} block boundary", starts[BLOCK_ROUNDS] + 16),
                 (f"chi {layer} last coefficient", pos - 16),
                 (f"chi {layer} cross", pos),
             ])
@@ -143,7 +153,7 @@ def mutations(packet, *, client, merged):
             coefficients = list(payload)
         else:
             payload.extend([("d_x", 32 + CX), ("last online d byte", start - 1)])
-        depth = carry = 18 if MDS else 19
+        depth = carry = DEPTH
         rows_base, k_tuned, s_tuned, rows_tuned = CLIENT_ROWS
     else:
         start = PREP + RING if merged else RING
@@ -292,7 +302,7 @@ class CLI:
 
     def finish(self):
         flow = "merged" if self.merged else "split"
-        expected = (288 if self.merged else 295) - (2 if MDS else 0)
+        expected = (288 if self.merged else 295) - 2 * (19 - DEPTH)
         if JOINT:
             # All 16 bytes of b are covered. No offline d fragment or
             # ring-canonicality checks on b exist in this layout.

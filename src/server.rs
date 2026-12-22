@@ -230,7 +230,9 @@ pub(crate) fn slot_tag(sk: &[u8], pk: &[u8], data: &[u8]) -> Result<[u8; 32], St
     if sk.len() != SK_BYTES || pk.len() != PK_BYTES {
         return Err("invalid server key encoding".into());
     }
-    let domain = if cfg!(feature = "mds") {
+    let domain = if cfg!(feature = "hash-prg") {
+        b"BQFRS/HashPRG-v1/server-pending/v3\0".as_slice()
+    } else if cfg!(feature = "mds") {
         b"BQFRS/MDS/server-pending/v3\0".as_slice()
     } else {
         b"BQFRS/server-pending/v3\0".as_slice()
@@ -402,7 +404,7 @@ fn output(x: &[u8; 16], pk: &[u8], v: &[u64]) -> Vec<u8> {
 pub fn eval(x: &[u8; 16], pk: &[u8], sk: &[u8]) -> Result<Vec<u8>, String> {
     check_pk(pk)?;
     let bits = secret_bits(sk, pk)?;
-    let h = map_words(&xof(x, H / 8));
+    let h = hash_words(&xof(x, H / 8), &pk[..32]);
     let mut v = Ntt::new().apply(h, signed(&bits[..10 * N]));
     let mut stream = Stream::new(ROE, &[&sk[..16], x].concat());
     for a in &mut v {

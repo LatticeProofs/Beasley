@@ -29,6 +29,7 @@ pub(super) fn batch(mat: &[u64], weights: &[E], out: &mut [E]) {
     scalar(mat, weights, out)
 }
 
+#[cfg(any(test, not(feature = "hash-prg")))]
 pub(super) fn digits(out: &mut [E], mut v: E) {
     #[cfg(target_arch = "x86_64")]
     if out.len() % 32 == 0 && std::is_x86_feature_detected!("avx512f") {
@@ -43,7 +44,9 @@ pub(super) fn digits(out: &mut [E], mut v: E) {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::super::{scale, E, EPS, Q};
+    #[cfg(any(test, not(feature = "hash-prg")))]
+    use super::super::scale;
+    use super::super::{E, EPS, Q};
     use std::arch::x86_64::*;
     type V = __m512i;
     #[inline]
@@ -117,6 +120,7 @@ mod x86 {
         }
     }
 
+    #[cfg(any(test, not(feature = "hash-prg")))]
     #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn digits(out: &mut [E], mut x: E) {
         for chunk in out.chunks_exact_mut(32) {

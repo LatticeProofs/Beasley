@@ -4,11 +4,11 @@ set -euo pipefail
 umask 077
 ulimit -c 0
 if (( $# != 1 )) || [[ $1 != /* || ! -f $1 || ! -x $1 ]]; then
-    echo "usage: QFRS_MAP=shake96|mds $0 /absolute/path/to/beasley-qfrs" >&2
+    echo "usage: QFRS_MAP=shake96|mds|hash-prg $0 /absolute/path/to/beasley-qfrs" >&2
     exit 2
 fi
 case "${QFRS_MAP:-}" in
-    shake96|mds) ;;
+    shake96|mds|hash-prg) ;;
     *) echo "missing or invalid QFRS_MAP" >&2; exit 2 ;;
 esac
 export QFRS_LAYOUT="${QFRS_LAYOUT:-original}"

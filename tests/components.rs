@@ -59,7 +59,22 @@ fn proof_shapes_match_the_compact_codec() {
     // independent of the formulas used by the prover and verifier.
     let layout = usize::from(cfg!(feature = "packed")) + usize::from(cfg!(feature = "joint-mask"));
     let gkr = usize::from(cfg!(feature = "joint-gkr")) + usize::from(cfg!(feature = "aligned"));
-    let (active, bits, pads, messages) = if cfg!(feature = "mds") {
+    let (active, bits, pads, messages) = if cfg!(feature = "hash-prg") {
+        (
+            [72_832, 53_376, 42_112],
+            [82_786, 63_328, 52_064],
+            if layout == 0 {
+                [1311, 1158, 1077]
+            } else {
+                [1225, 1089, 1024]
+            },
+            if layout == 0 {
+                [1271, 1118, 1037]
+            } else {
+                [1186, 1050, 985]
+            },
+        )
+    } else if cfg!(feature = "mds") {
         (
             [216_640, 197_184, 185_920],
             [293_988, 274_532, 263_268],
@@ -78,7 +93,13 @@ fn proof_shapes_match_the_compact_codec() {
     assert_eq!(Client.bits(), bits[layout]);
     assert_eq!(Client.pads(), pads[gkr]);
     assert_eq!(Client.messages(), messages[gkr]);
-    let independent = if cfg!(feature = "mds") { 42 } else { 43 };
+    let independent = if cfg!(feature = "hash-prg") {
+        [41, 40, 40][layout]
+    } else if cfg!(feature = "mds") {
+        42
+    } else {
+        43
+    };
     assert_eq!(
         Client.terminal_checks(),
         if gkr == 0 { independent } else { 24 }

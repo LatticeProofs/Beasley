@@ -4,9 +4,28 @@
 
 pub const BLOCKS: usize = OUT.div_ceil(RATE);
 pub(super) const STRIDE: usize = 2048;
-const LAYER: usize = 256 * STRIDE;
+// HashPRG needs five axes for 19 permutations. The original layout
+// needs a sixth for its depth-17 tree when paired with 11 wire axes.
+// Keep the same dimension within each layout for all proof schedules.
+pub(super) const BLOCK_ROUNDS: usize = if cfg!(feature = "hash-prg") {
+    if cfg!(feature = "packed") {
+        5
+    } else {
+        6
+    }
+} else {
+    8
+};
+const LAYER: usize = (1 << BLOCK_ROUNDS) * STRIDE;
+const _: () = assert!(BLOCKS <= (1 << BLOCK_ROUNDS));
 pub(super) const RATE: usize = 136;
-pub const OUT: usize = if cfg!(feature = "mds") { 20536 } else { 30720 };
+pub const OUT: usize = if cfg!(feature = "hash-prg") {
+    2560
+} else if cfg!(feature = "mds") {
+    20536
+} else {
+    30720
+};
 
 pub const RC: [u64; 24] = [
     0x0000000000000001,
@@ -213,7 +232,9 @@ mod tests {
         );
         assert_eq!(
             u128::from_be_bytes(out[OUT - 16..].try_into().unwrap()),
-            if cfg!(feature = "mds") {
+            if cfg!(feature = "hash-prg") {
+                0x5e3e7f2c41fab99560f8b31e829d7297
+            } else if cfg!(feature = "mds") {
                 0x4485e3e492e363b9dafcf1685856fce3
             } else {
                 0xaa972efa77c13d623a5e87269541297e
@@ -254,7 +275,7 @@ mod tests {
             r
         };
         let mut input = vec![0u8; LAYER];
-        let start = 147 * STRIDE;
+        let start = (BLOCKS - 1) * STRIDE;
         for v in &mut input[start..start + 1600] {
             *v = (next() & 1) as u8;
         }

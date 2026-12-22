@@ -2,14 +2,14 @@
 //!
 //! Fold the tree from the high bit down. Its last active bit then has
 //! weights [1, beta]. Earlier bits use the previous layer's equality
-//! factors in transcript order. The first min(8, depth-1) of these also
+//! factors in transcript order. The first min(block axes, depth-1) also
 //! occur in the block sumcheck. The aligned profile factors them out.
 //!
 //! On unused dimensions the tree contributes a constant times a public
 //! affine factor whose Boolean sum is one. Simply repeating the constant
 //! on both endpoints would erase the entire claim in characteristic two.
 
-use super::{dense::Round, simd};
+use super::{dense::Round, keccak::BLOCK_ROUNDS, simd};
 use crate::mul;
 
 type Triple = [u128; 3];
@@ -110,7 +110,7 @@ impl Partner {
         data: Option<Siblings>,
     ) -> Self {
         let depth = previous.len() + 1;
-        assert!(shared <= previous.len().min(8));
+        assert!(shared <= previous.len().min(BLOCK_ROUNDS));
         Self {
             previous,
             beta,
@@ -301,9 +301,9 @@ mod tests {
     fn mixed_rounds_match_natural_order() {
         let mut next = stream();
         for depth in 1..=12usize {
-            for shared in [0, (depth - 1).min(8)] {
+            for shared in [0, (depth - 1).min(BLOCK_ROUNDS)] {
                 for mode in 0..4 {
-                    let mut block: [u128; 8] = std::array::from_fn(|_| next());
+                    let mut block: [u128; BLOCK_ROUNDS] = std::array::from_fn(|_| next());
                     let mut previous: Vec<_> = (1..depth).map(|_| next()).collect();
                     if mode == 0 {
                         block.fill(0);
@@ -311,7 +311,7 @@ mod tests {
                     if mode == 1 {
                         block.fill(1);
                     }
-                    let common = (depth - 1).min(8);
+                    let common = (depth - 1).min(BLOCK_ROUNDS);
                     previous[..common].copy_from_slice(&block[..common]);
                     let beta = if mode < 2 { mode as u128 } else { next() };
                     let mut b: Vec<_> = (0..1 << depth).map(|_| next()).collect();
@@ -326,17 +326,17 @@ mod tests {
                         Some((b.clone(), c.clone())),
                     );
                     let mut verifier = Partner::new(previous.clone(), beta, shared, weight, None);
-                    for step in 0..19 {
+                    for step in 0..(BLOCK_ROUNDS + 11) {
                         let [p, q, s] = [next(), next(), next()];
                         let r = if mode < 2 { mode as u128 } else { next() };
-                        let round = if step < 8 {
+                        let round = if step < BLOCK_ROUNDS {
                             Round::Equality(block[step])
                         } else {
                             Round::Wire
                         };
                         let eval = |x: u128| {
                             let chi = p ^ mul(x, q ^ mul(s, x));
-                            let chi = if step < 8 {
+                            let chi = if step < BLOCK_ROUNDS {
                                 mul(prefix, mul(1 ^ block[step] ^ x, chi))
                             } else {
                                 chi
@@ -350,7 +350,15 @@ mod tests {
                             chi ^ mul(tree, weight)
                         };
                         let claim = eval(0) ^ eval(1);
-                        let cs = [p, if step >= 8 && step >= depth { 0 } else { q }, s];
+                        let cs = [
+                            p,
+                            if step >= BLOCK_ROUNDS && step >= depth {
+                                0
+                            } else {
+                                q
+                            },
+                            s,
+                        ];
                         let message = partner.message(step, &block, prefix, cs);
                         let replay = verifier.message(step, &block, prefix, [0; 3]);
                         let expected_cubic = step >= shared && step < depth;
@@ -370,7 +378,7 @@ mod tests {
                         assert_eq!(actual, eval(r), "depth={depth} step={step} shared={shared}");
                         partner.fold(step, &block, r);
                         verifier.fold(step, &block, r);
-                        if step < 8 {
+                        if step < BLOCK_ROUNDS {
                             prefix = mul(prefix, 1 ^ block[step] ^ r);
                         }
                         let factor = if step < previous.len() {

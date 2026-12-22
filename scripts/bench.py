@@ -61,6 +61,11 @@ SERVER_PENDING = PREQ_BYTES + PREP_BYTES + 46_592 // 8 + DIGEST_BYTES
 # (k, s, n) by mapping and layout. Columns follow GKR_MODES. Derive the
 # row count from the witness independently of the static regression vectors.
 TUNED_CLIENT = {
+    "hash-prg": {
+        "original": ((211, 12, 7708), (212, 12, 7744), (205, 12, 7486)),
+        "packed": ((205, 12, 7486), (206, 12, 7523), (200, 12, 7302)),
+        "joint-mask": ((197, 12, 7192), (198, 12, 7228), (192, 12, 7007)),
+    },
     "shake96": {
         "original": ((306, 18, 11647), (296, 17, 11205), (303, 18, 11537)),
         "packed": ((298, 17, 11279), (301, 18, 11463), (295, 17, 11169)),
@@ -103,14 +108,20 @@ def geometry(role, mapping):
         raise ValueError(f"unknown mapping {mapping!r}")
     k, s, n = 349, 12, 2443
     if role == 1:
-        states, depth = (226, 19) if mapping == "shake96" else (151, 18)
+        states, depth = {
+            "shake96": (226, 19),
+            "mds": (151, 18),
+            "hash-prg": (19, 17 if LAYOUT == "original" else 16),
+        }[mapping]
         bits = 128 + states * 1600 + SUFFIX_BITS + 2 * depth
-        pads = 1 + 24 * 43 + depth * (depth + 1) + 4 * depth
-        messages = 1 + 24 * 42 + 1 + depth * (depth + 1) + 3 * depth
+        block_rounds = max(5, depth - 11) if mapping == "hash-prg" else 8
+        chi = block_rounds + 11
+        pads = 1 + 24 * (2 * chi + 5) + depth * (depth + 1) + 4 * depth
+        messages = 1 + 24 * (2 * chi + 4) + 1 + depth * (depth + 1) + 3 * depth
         if GKR != "separate":
             # A paired round replaces four coefficients by three. Aligned
             # rounds sharing an equality factor need only two.
-            saved = sum(j + (min(j - 1, 8) if GKR == "aligned" else 0)
+            saved = sum(j + (min(j - 1, block_rounds) if GKR == "aligned" else 0)
                         for j in range(1, depth + 1))
             messages -= saved
             pads -= saved

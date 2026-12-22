@@ -66,7 +66,7 @@ def main():
         for gkr in ("separate", "joint-gkr", "aligned"):
             os.environ.update(QFRS_LAYOUT=layout, QFRS_GKR=gkr)
             bench = runpy.run_path(str(Path(__file__).with_name("bench.py")))
-            for mapping in ("mds", "shake96"):
+            for mapping in ("mds", "shake96", "hash-prg"):
                 for role in (1, 2):
                     g = bench["geometry"](role, mapping)
                     size, bounds = inspect(g)
