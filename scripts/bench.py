@@ -44,11 +44,19 @@ GKR_MODES = ("separate", "joint-gkr", "aligned")
 if GKR not in GKR_MODES:
     raise ValueError(f"unknown GKR format {GKR!r}")
 JOINT = LAYOUT == "joint-mask"
+NIZK = os.environ.get("QFRS_NIZK", "baseline")
+if NIZK not in ("baseline", "pcs", "binding", "binding-only"):
+    raise ValueError(f"unknown NIZK profile {NIZK!r}")
+if NIZK != "baseline" and not (TUNED and JOINT and GKR == "aligned"):
+    raise ValueError("NIZK profiles require --joint-mask --tuned --aligned")
+BINDING = NIZK in ("binding", "binding-only")
+# The key certificate (role 3) has no online payload.
+PROOF_ROLES = (1, 2, 3) if BINDING else (1, 2)
 MAGIC = b"BQFRS002"
 RING_BYTES = 512 * 8
 FIELD_BYTES = 16
 DIGEST_BYTES = 32
-QUERIES = 50 if TUNED else 84
+QUERIES = 33 if NIZK in ("pcs", "binding") else (50 if TUNED else 84)
 CX_BYTES = 5 * RING_BYTES
 CR_BYTES = (25 if LAYOUT == "original" else 6) * RING_BYTES
 DX_BYTES = 16 if JOINT else 6 * RING_BYTES
@@ -89,7 +97,7 @@ CK3 = segment(25, 30) if LAYOUT == "original" else segment(6, 11)
 CK2 = segment(15, 20)
 VR = segment(5, 10)
 PUBLIC_READ_BYTES = {
-    "request": CK1 + CK3 + VR,
+    "request": CK1 + CK3 + VR + (CK2 if BINDING else 0),
     "blind-eval": CK1 + CK3 + CK2 + VR,
     "finalize": CK2 + VR,
 }
@@ -100,12 +108,16 @@ def payload_bytes(role, merged):
         return CX_BYTES + (CR_BYTES + DX_BYTES if merged else DIGEST_BYTES + INPUT_BYTES)
     if role == 2:
         return (11 if merged else 1) * RING_BYTES
+    if role == 3 and BINDING:
+        return 0
     raise ValueError(f"unknown proof role {role}")
 
 
 def geometry(role, mapping):
     if mapping not in TUNED_CLIENT:
         raise ValueError(f"unknown mapping {mapping!r}")
+    if NIZK != "baseline" and mapping != "hash-prg":
+        raise ValueError("NIZK profiles require --hash-prg")
     k, s, n = 349, 12, 2443
     if role == 1:
         states, depth = {
@@ -125,20 +137,34 @@ def geometry(role, mapping):
                         for j in range(1, depth + 1))
             messages -= saved
             pads -= saved
-        if TUNED:
+        if NIZK in ("pcs", "binding"):
+            k, s, n = 154, 13, 38_316
+        elif TUNED:
             k, s, n = TUNED_CLIENT[mapping][LAYOUT][GKR_MODES.index(GKR)]
+    elif BINDING and role in (2, 3):
+        # Online: k, e*, e_v, e_u. Key proof: k, rho_k, e*.
+        # Both trees have depth 16 and keep 18-bit masked quotients.
+        active = (10 + 21 + 91 if role == 2 else 10 + 40 + 21) * 512
+        bits, pads, messages = active + 36, 336, 321
+        if role == 3:
+            k, s, n = 117, 10, 28_172
+        else:
+            k, s, n = (120, 11, 29_352) if NIZK == "binding" else (169, 12, 6159)
     elif role == 2:
         bits, pads, messages = 72_192 + 36, 374, 358
-        if TUNED:
+        if NIZK == "pcs":
+            k, s, n = 131, 11, 31_948
+        elif TUNED:
             k, s, n = 169, 12, 6159
     else:
         raise ValueError(f"unknown proof role {role}")
     # 129 trace-zero packing cells, two fingerprint masks, three PCS rows.
     # The compact codec reconstructs u and f*, leaving data rows plus m.
     nw = (bits + 127) // 128 + pads + 129 + 2
-    width = k - QUERIES
+    queries = 33 if role == 3 else QUERIES
+    width = k - queries
     return {
-        "k": k, "s": s, "n": n, "t": QUERIES, "witness_cells": nw,
+        "k": k, "s": s, "n": n, "t": queries, "witness_cells": nw,
         "opened_rows": (nw + width - 1) // width + 1, "messages": messages,
     }
 
@@ -214,7 +240,8 @@ def environment(args, mapping, sources, binary):
         "layout": LAYOUT,
         "tuned": TUNED,
         "gkr": GKR,
-        "proof_geometry": {str(i): geometry(i, mapping) for i in (1, 2)},
+        "nizk": NIZK,
+        "proof_geometry": {str(i): geometry(i, mapping) for i in PROOF_ROLES},
         "mode": "cold" if args.cold else "resident",
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "arch": platform.machine(),
@@ -245,6 +272,7 @@ def breakdown(data, role, mapping, merged):
     """Split one verified packet into payload, frontend proof and PCS bytes."""
     payload = payload_bytes(role, merged)
     profile = geometry(role, mapping)
+    queries = profile["t"]
     k, rows, messages = profile["k"], profile["opened_rows"], profile["messages"]
     if not data.startswith(MAGIC, payload):
         raise ValueError(f"unexpected compact proof for role {role}")
@@ -255,9 +283,9 @@ def breakdown(data, role, mapping, merged):
         "magic_root_fingerprints": len(MAGIC) + DIGEST_BYTES + fingerprints,
         "masked_gkr_and_carry": FIELD_BYTES * messages,
         "packing": 129 * FIELD_BYTES,
-        "polygero_response": FIELD_BYTES * (3 * k + profile["s"] - QUERIES),
-        "opened_rows": rows * QUERIES * FIELD_BYTES,
-        "nonces": DIGEST_BYTES * QUERIES,
+        "polygero_response": FIELD_BYTES * (3 * k + profile["s"] - queries),
+        "opened_rows": rows * queries * FIELD_BYTES,
+        "nonces": DIGEST_BYTES * queries,
         "frontier_count": 8,
         "seal": DIGEST_BYTES,
     }
@@ -266,7 +294,7 @@ def breakdown(data, role, mapping, merged):
     count_start = count_end - fields["frontier_count"]
     count = int.from_bytes(data[count_start:count_end], "little")
     # Same cap as the Longfellow proof reader, before any frontier allocation.
-    if not 0 < count <= QUERIES * ((profile["n"] - 1).bit_length() + 1):
+    if not 0 < count <= queries * ((profile["n"] - 1).bit_length() + 1):
         raise ValueError(f"proof {role} has invalid frontier length")
     fields["merkle_digests"] = DIGEST_BYTES * count
     if sum(fields.values()) != len(data):
@@ -439,8 +467,21 @@ def account_packets(row, wd, mapping, merged):
     for file in ("setup", PUBLIC_KEY, "server/secret.bin", "state", "final"):
         row[file + "_bytes"] = size(wd / file)
     expected_state = 16 + 1280 + DIGEST_BYTES + (0 if merged else PREQ_BYTES + PREP_BYTES)
-    if row["state_bytes"] != expected_state or row[PUBLIC_KEY + "_bytes"] != 96 + 15 * RING_BYTES + 32:
+    expected_pk = 96 + (18 if BINDING else 15) * RING_BYTES + 32
+    expected_sk = 16 + (71 if BINDING else 50) * 512 // 8
+    if row["state_bytes"] != expected_state or row[PUBLIC_KEY + "_bytes"] != expected_pk:
         raise ValueError("unexpected state or public key length")
+    if row["server/secret.bin_bytes"] != expected_sk:
+        raise ValueError("unexpected secret key length")
+    cert = wd / (PUBLIC_KEY + ".cert")
+    if cert.is_file() != BINDING:
+        raise ValueError("certificate presence differs from selected profile")
+    row["certificate_bytes"] = 0
+    if BINDING:
+        raw = cert.read_bytes()
+        row.update(breakdown(raw, 3, mapping, merged))
+        row["certificate_bytes"] = len(raw)
+    row["public_key.bytes"] = expected_pk + row["certificate_bytes"]
     for role, file, key in ((1, "req", "request"), (2, "rsp", "response")):
         if size(wd / file) != row[key + "_bytes"]:
             raise ValueError(f"{key} length differs from CLI report")
@@ -473,7 +514,7 @@ def aggregate(row, offline_bytes, merged):
         raise ValueError("unexpected per-slot public payload length")
 
     row["per_slot.bytes"] = row["online.bytes"] + row["offline.bytes"]
-    row["first_use.bytes"] = row["per_slot.bytes"] + row[PUBLIC_KEY + "_bytes"]
+    row["first_use.bytes"] = row["per_slot.bytes"] + row["public_key.bytes"]
     for metric in ("wall_ms", "cpu_ms"):
         row["offline." + metric] = (
             0 if merged else row["pre-client." + metric] + row["pre-server." + metric]

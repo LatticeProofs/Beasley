@@ -6,18 +6,30 @@
 //!
 //! pk: ck1_seed[32] || ck3_seed[32] || ck2_seed[32] || c_k[15] || c_s[32]
 //! sk: seed[16] || packed k+,k-,rho_k+,rho_k- (least significant bit first)
+//! With binding-rows, append b_*[3] to pk and the packed 7-bit errors
+//! e_*[3] to sk. The separate key proof links b_* to the original c_k.
 //! Both modes bind v[10] || u[1] in R2. Split mode sends v in advance.
 //! Merged mode sends both components with the proof.
 
 use super::*;
 
-pub const PK_BYTES: usize = 96 + 15 * N * 8 + 32;
-pub const SK_BYTES: usize = 16 + KEY_BITS / 8;
+const CK_END: usize = 96 + 15 * N * 8;
+const BASE_PK: usize = CK_END + 32;
+const STAR_ROWS: usize = if cfg!(feature = "binding-rows") { 3 } else { 0 };
+const STAR_BITS: usize = STAR_ROWS * N * 7;
+pub const PK_BYTES: usize = BASE_PK + STAR_ROWS * N * 8;
+pub const SK_BYTES: usize = 16 + KEY_WITNESS / 8;
 pub const RESPONSE_BYTES: usize = 11 * N * 8;
 const KEY_BITS: usize = 50 * N;
 const V_BITS: usize = 10 * N * 7;
 pub(crate) const NOISE_BITS: usize = V_BITS + N * 21;
-pub(crate) const WITNESS: usize = KEY_BITS + NOISE_BITS;
+pub(crate) const KEY_WITNESS: usize = KEY_BITS + STAR_BITS;
+const ONLINE_KEY_BITS: usize = if cfg!(feature = "binding-rows") {
+    10 * N + STAR_BITS
+} else {
+    KEY_BITS
+};
+pub(crate) const WITNESS: usize = ONLINE_KEY_BITS + NOISE_BITS;
 pub(super) const CK2: &[u8] = b"Beasley-QFRS-v1/ck2\0";
 const ROS: &[u8] = b"Beasley-QFRS-v1/ROs\0";
 const ROPK: &[u8] = b"Beasley-QFRS-v1/ROpk\0";
@@ -31,8 +43,12 @@ fn words(raw: &[u8]) -> impl Iterator<Item = u64> + '_ {
         .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
 }
 
-fn check_pk(pk: &[u8]) -> Result<(), String> {
-    if pk.len() != PK_BYTES || words(&pk[96..PK_BYTES - 32]).any(|v| v >= Q) {
+pub(crate) fn check_pk(pk: &[u8]) -> Result<(), String> {
+    if pk.len() != PK_BYTES
+        || words(&pk[96..CK_END])
+            .chain(words(&pk[BASE_PK..]))
+            .any(|v| v >= Q)
+    {
         return Err("invalid server public key encoding".into());
     }
     Ok(())
@@ -59,7 +75,10 @@ fn check_response(response: &[u8]) -> Result<(), String> {
 // c_k commits to ten binary polynomials k+, k-. The lower block uses
 // message modulus 2. The signed key k = k+ - k- is used by v and u.
 fn commitment(ck2: &[u8], bits: &[u8]) -> Vec<u8> {
-    let mut ck = Ntt::new().apply(matrix(CK2, ck2, 15, 20).to_vec(), signed(&bits[10 * N..]));
+    let mut ck = Ntt::new().apply(
+        matrix(CK2, ck2, 15, 20).to_vec(),
+        signed(&bits[10 * N..KEY_BITS]),
+    );
     for (v, &b) in ck[5 * N..].iter_mut().zip(&bits[..10 * N]) {
         *v = add(*v, b as u64);
     }
@@ -81,6 +100,14 @@ pub fn keygen_with_setup(ck: &[u8; 96]) -> (Vec<u8>, Vec<u8>) {
     pk.extend(commitment(&ck[64..96], &bits));
     pk.extend(xof(&[ROS, &sk].concat(), 32));
     sk.extend(pack_lsb(&bits));
+    #[cfg(feature = "binding-rows")]
+    {
+        let mut b = star_product(&pk, &bits);
+        let mut err = Vec::with_capacity(STAR_BITS);
+        draw_noise(&mut b, &mut err, false, b"Beasley-QFRS-v1/binding-error\0");
+        put(&mut pk, &b);
+        sk.extend(pack_lsb(&err));
+    }
     (pk, sk)
 }
 
@@ -94,13 +121,13 @@ fn decode_secret(sk: &[u8], pk: &[u8]) -> Result<Vec<u8>, String> {
         .collect();
     // The proof relation permits both 11 and 00 as signed zero.
     // A persisted secret key uses the sampler's canonical 00 only.
-    for block in [&bits[..10 * N], &bits[10 * N..]] {
+    for block in [&bits[..10 * N], &bits[10 * N..KEY_BITS]] {
         let (p, n) = block.split_at(block.len() / 2);
         if p.iter().zip(n).any(|(a, b)| a & b != 0) {
             return Err("noncanonical secret trit encoding".into());
         }
     }
-    if xof(&[ROS, &sk[..16]].concat(), 32) != pk[PK_BYTES - 32..] {
+    if xof(&[ROS, &sk[..16]].concat(), 32) != pk[CK_END..BASE_PK] {
         return Err("server key mismatch".into());
     }
     Ok(bits)
@@ -108,10 +135,51 @@ fn decode_secret(sk: &[u8], pk: &[u8]) -> Result<Vec<u8>, String> {
 
 fn secret_bits(sk: &[u8], pk: &[u8]) -> Result<Vec<u8>, String> {
     let bits = decode_secret(sk, pk)?;
-    if commitment(&pk[64..96], &bits) != pk[96..PK_BYTES - 32] {
+    if commitment(&pk[64..96], &bits) != pk[96..CK_END] {
         return Err("server key mismatch".into());
     }
+    #[cfg(feature = "binding-rows")]
+    {
+        let b = star_product(pk, &bits);
+        for ((a, digits), target) in b
+            .iter()
+            .zip(bits[KEY_BITS..].chunks_exact(7))
+            .zip(words(&pk[BASE_PK..]))
+        {
+            let low = digits[..6]
+                .iter()
+                .enumerate()
+                .fold(0i32, |x, (j, &bit)| x | (i32::from(bit) << j));
+            let err = low - 63 * i32::from(digits[6]);
+            if (digits[6] == 1 && low == 63) || add_error(*a, err) != target {
+                return Err("binding row mismatch or noncanonical zero".into());
+            }
+        }
+    }
     Ok(bits)
+}
+
+// Expand the independent public rows from authenticated setup material.
+// Both A_* and CK2 use the same setup seed with disjoint SHAKE domains.
+#[cfg(feature = "binding-rows")]
+fn star_matrix(pk: &[u8]) -> Vec<u64> {
+    expand_matrix(
+        b"Beasley-QFRS-v1/binding-matrix\0",
+        &pk[64..96],
+        STAR_ROWS,
+        5,
+    )
+}
+
+#[cfg(feature = "binding-rows")]
+fn star_product(pk: &[u8], bits: &[u8]) -> Vec<u64> {
+    Ntt::new().apply(star_matrix(pk), signed(&bits[..10 * N]))
+}
+
+#[cfg(feature = "binding-rows")]
+pub(crate) fn key_witness(pk: &[u8], sk: &[u8]) -> Result<Vec<u8>, String> {
+    check_pk(pk)?;
+    secret_bits(sk, pk)
 }
 
 // V_r^T is generated by the client. Transpose the 5 x 10 matrix of
@@ -211,8 +279,12 @@ fn add_error(v: u64, x: i32) -> u64 {
 // Encode x = low - beta*sign, beta = 2^m - 1. Arbitrary binary digits
 // give a value in [-beta,beta]. Zero has two legal encodings.
 fn add_noise(values: &mut [u64], bits: &mut Vec<u8>, wide: bool) {
+    draw_noise(values, bits, wide, if wide { FRESH_U } else { FRESH_V })
+}
+
+fn draw_noise(values: &mut [u64], bits: &mut Vec<u8>, wide: bool, domain: &'static [u8]) {
     let m = if wide { 20 } else { 6 };
-    let mut stream = Stream::new(if wide { FRESH_U } else { FRESH_V }, &random(32));
+    let mut stream = Stream::new(domain, &random(32));
     for v in values {
         let x = stream.noise(wide);
         *v = add_error(*v, x);
@@ -295,7 +367,9 @@ pub(crate) fn respond_authenticated(
         return Err("invalid offline error bits".into());
     }
     let mut bits = decode_secret(sk, pk)?;
-    bits.reserve_exact(WITNESS - KEY_BITS);
+    #[cfg(feature = "binding-rows")]
+    bits.drain(10 * N..KEY_BITS);
+    bits.reserve_exact(NOISE_BITS);
     bits.extend_from_slice(ebits);
     let k = signed(&bits[..10 * N]);
     let mut u = Ntt::new().apply(words(&request[CK_BYTES..CR_START]).collect(), k);
@@ -311,8 +385,8 @@ pub(crate) fn respond_authenticated(
     Ok((encoded, bits))
 }
 
-// Equation order: c_k[15], v[10], u[1]. Witness order: k+,k-,rho_k+,
-// rho_k-, then the 7-bit e_s coefficients and 21-bit e'_s coefficients.
+// Both online modes continue to verify v[10] and u[1]. With a certified key,
+// the three b_* equations replace all 15 commitment equations online.
 pub fn project2(
     pk: &[u8],
     request: &[u8],
@@ -322,11 +396,34 @@ pub fn project2(
 ) -> Result<(Vec<E>, E), String> {
     check_request(pk, request)?;
     check_response(response)?;
+    project_rows::<false>(pk, request, response, alpha, gamma)
+}
+
+/// The certificate uses k+,k-,rho_k+,rho_k-,e_* and checks c_k[15] || b_*[3].
+#[cfg(feature = "binding-rows")]
+pub(crate) fn project_key(pk: &[u8], alpha: E, gamma: E) -> Result<(Vec<E>, E), String> {
+    check_pk(pk)?;
+    project_rows::<true>(pk, &[], &[], alpha, gamma)
+}
+
+// Equation order is c_k (when present), b_* (when present), then v and u
+// (online only). All use the very same ten binary key polynomials.
+fn project_rows<const CERTIFICATE: bool>(
+    pk: &[u8],
+    request: &[u8],
+    response: &[u8],
+    alpha: E,
+    gamma: E,
+) -> Result<(Vec<E>, E), String> {
     if alpha.into_iter().chain(gamma).any(|x| x >= Q) {
-        return Err("noncanonical R2 challenge".into());
+        return Err("noncanonical server challenge".into());
     }
-    let mut weights = [[1, 0]; 26];
-    for j in 1..26 {
+    let ck_rows = if CERTIFICATE || STAR_ROWS == 0 { 15 } else { 0 };
+    let rows = ck_rows + STAR_ROWS + if CERTIFICATE { 0 } else { 11 };
+    let len = if CERTIFICATE { KEY_WITNESS } else { WITNESS };
+    let mut powers_gamma = [[1, 0]; 26];
+    let weights = &mut powers_gamma[..rows];
+    for j in 1..rows {
         weights[j] = times(gamma, weights[j - 1]);
     }
     let mut powers = [[1, 0]; N];
@@ -335,40 +432,56 @@ pub fn project2(
     }
     let modulus = plus([1, 0], times(alpha, powers[N - 1]));
     let mut target = [0, 0];
-    let rhs = pk[96..PK_BYTES - 32]
+    let rhs = pk[96..96 + ck_rows * N * 8]
         .chunks_exact(8 * N)
+        .chain(pk[BASE_PK..].chunks_exact(8 * N))
         .chain(response.chunks_exact(8 * N));
-    for (row, &weight) in rhs.zip(&weights) {
+    for (row, &weight) in rhs.zip(weights.iter()) {
         let eval = words(row)
             .zip(&powers)
             .fold([0, 0], |acc, (v, &a)| plus(acc, scale(a, v)));
         target = plus(target, times(weight, eval));
     }
-    let mut c = vec![[0; 2]; WITNESS];
-    let mut key_matrix = vr_from_cr(&request[CR_START..DX_START]);
-    key_matrix.extend(words(&request[CK_BYTES..CR_START]));
+    let mut c = vec![[0; 2]; len];
+    #[cfg(feature = "binding-rows")]
+    let mut key_matrix = star_matrix(pk);
+    #[cfg(not(feature = "binding-rows"))]
+    let mut key_matrix = Vec::new();
+    if !CERTIFICATE {
+        let vr = vr_from_cr(&request[CR_START..DX_START]);
+        if key_matrix.is_empty() {
+            key_matrix = vr;
+        } else {
+            key_matrix.extend(vr);
+        }
+        key_matrix.extend(words(&request[CK_BYTES..CR_START]));
+    }
     adjoint(
         &key_matrix,
-        &weights[15..],
+        &weights[ck_rows..],
         alpha,
         modulus,
         &mut c[..10 * N],
     );
-    adjoint(
-        &matrix(CK2, &pk[64..96], 15, 20),
-        &weights[..15],
-        alpha,
-        modulus,
-        &mut c[10 * N..KEY_BITS],
-    );
-    for (poly, &weight) in c[..10 * N].chunks_exact_mut(N).zip(&weights[5..15]) {
-        for (v, &a) in poly.iter_mut().zip(&powers) {
-            *v = plus(*v, times(a, weight));
+    let mut next = 10 * N;
+    if ck_rows != 0 {
+        adjoint(
+            &matrix(CK2, &pk[64..96], 15, 20),
+            &weights[..15],
+            alpha,
+            modulus,
+            &mut c[10 * N..KEY_BITS],
+        );
+        for (poly, &weight) in c[..10 * N].chunks_exact_mut(N).zip(&weights[5..15]) {
+            for (v, &a) in poly.iter_mut().zip(&powers) {
+                *v = plus(*v, times(a, weight));
+            }
         }
+        next = KEY_BITS;
     }
-    let mut next = KEY_BITS;
-    for (i, &weight) in weights[15..].iter().enumerate() {
-        let m = if i < 10 { 6 } else { 20 };
+    // b_* and v both have narrow errors. Only the final u has a wide one.
+    for (i, &weight) in weights[ck_rows..].iter().enumerate() {
+        let m = if i < STAR_ROWS + 10 { 6 } else { 20 };
         for &p in &powers {
             let unit = times(weight, p);
             let mut f = unit;
@@ -381,7 +494,7 @@ pub fn project2(
             next += 1;
         }
     }
-    debug_assert_eq!(next, WITNESS);
+    debug_assert_eq!(next, len);
     Ok((c, target))
 }
 
@@ -568,10 +681,59 @@ mod tests {
         assert!(slot_tag(&sk, &pk[1..], &data).is_err());
     }
     #[test]
+    #[cfg(feature = "binding-rows")]
+    fn key_projection_and_consistency() {
+        let (pk, sk) = keygen();
+        let bits = key_witness(&pk, &sk).unwrap();
+        assert_eq!(bits.len(), 36352);
+        let gamma = [0x7654321, 0x123456];
+        let alpha = [0x718191, 0xff2212];
+        let dot = |c: &[E]| {
+            c.iter()
+                .zip(&bits)
+                .fold([0, 0], |z, (&a, &b)| plus(z, scale(a, b as u64)))
+        };
+        for a in [alpha, [0, 0], [pow(7, (Q - 1) / (2 * N as u64)), 0]] {
+            let (c, y) = project_key(&pk, a, gamma).unwrap();
+            assert_eq!(c.len(), bits.len());
+            assert_eq!(dot(&c), y);
+        }
+        for offset in [96, BASE_PK, BASE_PK + 8 * N, BASE_PK + 16 * N] {
+            let mut bad = pk.clone();
+            let v = words(&bad[offset..]).next().unwrap();
+            bad[offset..offset + 8].copy_from_slice(&add(v, 1).to_le_bytes());
+            let (c, y) = project_key(&bad, alpha, gamma).unwrap();
+            assert_ne!(dot(&c), y);
+            assert!(key_witness(&bad, &sk).is_err());
+            bad[offset..offset + 8].copy_from_slice(&Q.to_le_bytes());
+            assert!(project_key(&bad, alpha, gamma).is_err());
+        }
+        let mut bad = sk.clone();
+        bad[16 + KEY_BITS / 8] ^= 1;
+        assert!(key_witness(&pk, &bad).is_err());
+        assert!(project_key(&pk[..BASE_PK], alpha, gamma).is_err());
+        assert!(project_key(&pk, [Q, 0], gamma).is_err());
+    }
+
+    #[test]
     fn r2_projection_and_evaluation() {
         let (pk, sk) = keygen();
-        assert_eq!(pk.len(), 61568);
-        assert_eq!(sk.len(), 3216);
+        assert_eq!(
+            pk.len(),
+            if cfg!(feature = "binding-rows") {
+                73856
+            } else {
+                61568
+            }
+        );
+        assert_eq!(
+            sk.len(),
+            if cfg!(feature = "binding-rows") {
+                4560
+            } else {
+                3216
+            }
+        );
         let ck: &[u8; 64] = pk[..64].try_into().unwrap();
         let (cr, rar, prebits, d0) = super::super::preprocess(ck);
         assert_eq!(cr.len(), CR_BYTES);
@@ -582,10 +744,17 @@ mod tests {
         let (req, suf) = request_online(&x, &xof(&x, H / 8), ck, &cr, &rar, &prebits, &d0);
         let (u, bits) = respond_authenticated(&sk, &pk, &req, &ebits).unwrap();
         assert_eq!(u.len(), 4096);
-        assert!(bits[KEY_BITS..] == ebits);
+        assert!(bits[ONLINE_KEY_BITS..] == ebits);
         let res = [v, u].concat();
         assert_eq!(res.len(), 45056);
-        assert_eq!(bits.len(), 72192);
+        assert_eq!(
+            bits.len(),
+            if cfg!(feature = "binding-rows") {
+                62464
+            } else {
+                72192
+            }
+        );
         assert!(bits.iter().all(|&b| b <= 1));
         let alpha = [0x718191, 0xff2212];
         let gamma = [0x7654321, 0x123456];
@@ -598,6 +767,14 @@ mod tests {
             let (c, y) = project2(&pk, &req, &res, a, gamma).unwrap();
             assert_eq!(c.len(), bits.len());
             assert!(dot(&c) == y);
+        }
+        #[cfg(feature = "binding-rows")]
+        for offset in [BASE_PK, BASE_PK + 8 * N, BASE_PK + 16 * N] {
+            let mut bad = pk.clone();
+            let w = words(&bad[offset..]).next().unwrap();
+            bad[offset..offset + 8].copy_from_slice(&add(w, 1).to_le_bytes());
+            let (c, y) = project2(&bad, &req, &res, alpha, gamma).unwrap();
+            assert_ne!(dot(&c), y);
         }
         let value = eval(&x, &pk, &sk).unwrap();
         assert_eq!(value.len(), 16);

@@ -76,11 +76,26 @@ fn canonical(a: &[u8], n: usize) -> Res<()> {
 fn ck(pk: &[u8]) -> &[u8; CK_BYTES] {
     pk[..CK_BYTES].try_into().unwrap()
 }
-fn check_pk(setup: &[u8], pk: &[u8]) -> Res<()> {
+fn check_encoding(setup: &[u8], pk: &[u8]) -> Res<()> {
     if setup.len() != SETUP || pk.len() != PK || setup != &pk[..SETUP] {
         return Err("untrusted setup or malformed public key".into());
     }
-    canonical(&pk[SETUP..PK - 32], 15 * RING)
+    server::check_pk(pk)
+}
+
+#[cfg(feature = "binding-rows")]
+#[path = "certificate.rs"]
+mod certificate;
+#[cfg(feature = "binding-rows")]
+pub use certificate::{certify_key, validate_key};
+
+fn check_pk(setup: &[u8], pk: &[u8]) -> Res<()> {
+    check_encoding(setup, pk)?;
+    #[cfg(feature = "binding-rows")]
+    if !certificate::validated(pk) {
+        return Err("call validate_key with the issuer certificate first".into());
+    }
+    Ok(())
 }
 fn hash(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();

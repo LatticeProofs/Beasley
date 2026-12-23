@@ -19,11 +19,19 @@ pub const Q: u64 = 0xffff_ffff_0000_0001;
 const ORDER: u128 = u128::MAX;
 const _: () = assert!(L + H <= N && (N as u128) * (Q as u128) < (1u128 << 83));
 
-const R2A_LEN: usize = 72_192;
+const R2A_LEN: usize = super::lattice::server::WITNESS;
+
+fn server_len(l: usize) -> bool {
+    #[cfg(feature = "binding-rows")]
+    if l == super::lattice::server::KEY_WITNESS {
+        return true;
+    }
+    l == R2A_LEN
+}
 
 /// Mask width is distinct from tree depth: R2A uses 18 bits at depth 17.
 pub fn carry(l: usize) -> usize {
-    if l == R2A_LEN {
+    if server_len(l) {
         18
     } else {
         H
@@ -39,7 +47,7 @@ pub fn width(l: usize) -> usize {
 pub fn mask(c: &[[u64; 2]], y: [u64; 2], bits: &[u8], otp: &[u8]) -> Result<[u32; 2], String> {
     let l = c.len();
     let h = carry(l);
-    if !matches!(l, L | R2A_LEN) || bits.len() != l || otp.len() != 2 * h {
+    if (l != L && !server_len(l)) || bits.len() != l || otp.len() != 2 * h {
         return Err("wrong projection, witness or pad length".into());
     }
     if y.iter().any(|&z| z >= Q) {
@@ -131,7 +139,7 @@ pub(super) fn compact(
 ) -> Result<Leaves, String> {
     let l = c.len();
     let h = carry(l);
-    if !matches!(l, L | R2A_LEN) || msg.iter().any(|&v| v >= 1 << h) {
+    if (l != L && !server_len(l)) || msg.iter().any(|&v| v >= 1 << h) {
         return Err("wrong projection length or oversized masked quotient".into());
     }
     if c.iter().any(|&v| v[0] >= Q || v[1] >= Q) {
@@ -183,7 +191,7 @@ pub(super) fn compact(
 pub fn leaves(c: &[[u64; 2]], msg: [u32; 2]) -> Result<Vec<(u128, u128)>, String> {
     let l = c.len();
     let h = carry(l);
-    if !matches!(l, L | R2A_LEN) || msg.iter().any(|&word| word >= 1 << h) {
+    if (l != L && !server_len(l)) || msg.iter().any(|&word| word >= 1 << h) {
         return Err("wrong projection length or oversized masked quotient".into());
     }
     let n = width(l);
@@ -233,7 +241,7 @@ pub fn leaves(c: &[[u64; 2]], msg: [u32; 2]) -> Result<Vec<(u128, u128)>, String
 // never depends on the witness.
 pub(super) fn trimmed_columns(leaves: &Leaves, bits: &[u8], otp: &[u8]) -> (Vec<u128>, Vec<u128>) {
     let l = bits.len();
-    assert!(matches!(l, L | R2A_LEN));
+    assert!(l == L || server_len(l));
     let h = carry(l);
     let n = (l + h).next_multiple_of(8192);
     assert!(n <= width(l));
@@ -281,7 +289,7 @@ pub(super) fn restore_columns(b: &mut Vec<u128>, c: &mut Vec<u128>, dense: usize
 /// Inputs are the validated witness and pads from mask().
 pub fn levels(leaves: &[(u128, u128)], bits: &[u8], otp: &[u8]) -> Vec<Vec<u128>> {
     let l = bits.len();
-    assert!(matches!(l, L | R2A_LEN));
+    assert!(l == L || server_len(l));
     let h = carry(l);
     let n = width(l);
     let depth = n.ilog2() as usize;
@@ -429,7 +437,12 @@ mod tests {
         assert_eq!((width(L), carry(L)), (N, H));
         let l = R2A_LEN;
         let n = width(l);
-        assert_eq!((n, carry(l)), (1 << 17, 18));
+        let depth = if cfg!(feature = "binding-rows") {
+            16
+        } else {
+            17
+        };
+        assert_eq!((n, carry(l)), (1 << depth, 18));
         let c = vec![[Q - 1, 7]; l];
         let bits = vec![1u8; l];
         let mut otp = [0u8; 36];
@@ -444,12 +457,12 @@ mod tests {
         assert_eq!(public.len(), 2 * n);
         assert_eq!(public[l + 18], (1, 0));
         let layers = levels(&public, &bits, &otp);
-        assert_eq!(layers.len(), 18);
-        assert_eq!(layers[17], roots(y));
+        assert_eq!(layers.len(), depth + 1);
+        assert_eq!(layers[depth], roots(y));
         otp[17] ^= 1;
         let wrong = levels(&public, &bits, &otp);
-        assert_ne!(wrong[17][0], layers[17][0]);
-        assert_eq!(wrong[17][1], layers[17][1]);
+        assert_ne!(wrong[depth][0], layers[depth][0]);
+        assert_eq!(wrong[depth][1], layers[depth][1]);
     }
 
     #[test]

@@ -104,12 +104,34 @@ fn proof_shapes_match_the_compact_codec() {
         Client.terminal_checks(),
         if gkr == 0 { independent } else { 24 }
     );
-    assert_eq!(Server.terminal_checks(), 17);
+    assert_eq!(
+        Server.terminal_checks(),
+        if cfg!(feature = "binding-rows") {
+            16
+        } else {
+            17
+        }
+    );
     assert_eq!(lattice::STMT_LEN, [147_520, 69_696, 45_136][layout]);
     assert_eq!(
         (Server.active(), Server.pads(), Server.messages()),
-        (72_192, 374, 358)
+        if cfg!(feature = "binding-rows") {
+            (62_464, 336, 321)
+        } else {
+            (72_192, 374, 358)
+        }
     );
+    #[cfg(feature = "binding-rows")]
+    {
+        let role = layout::Role::Key;
+        assert_eq!(
+            (role.active(), role.bits(), role.pads(), role.messages()),
+            (36352, 36388, 336, 321)
+        );
+        assert_eq!(tree::width(role.active()), 1 << 16);
+        assert_eq!(role.terminal_checks(), 16);
+        assert_eq!(role.bits() - role.otp(), 2 * tree::carry(role.active()));
+    }
     for role in [Client, Server] {
         assert_eq!(role.bits() - role.otp(), 2 * tree::carry(role.active()));
     }
@@ -143,4 +165,31 @@ fn unrelated_prewarm_cannot_change_the_client_projection() {
     let expected = project();
     lattice::prewarm(&[0x5a; 96]);
     assert!(project() == expected);
+}
+
+#[cfg(feature = "binding-rows")]
+#[test]
+fn certificate_cache_is_exact_and_thread_local() {
+    use longfellow_zk::qfrs::voprf as v;
+    let setup: [u8; 96] = random(96).try_into().unwrap();
+    let (pk, sk) = v::keygen(&setup);
+    let (cert, _) = v::certify_key(&setup, &pk, &sk).unwrap();
+    let evaluate = || v::eval(&setup, &pk, &sk, &[0; 16]);
+    assert!(evaluate().is_err());
+    assert!(v::validate_key(&setup, &pk, &cert).unwrap().is_some());
+    assert!(evaluate().is_ok());
+    assert!(v::validate_key(&setup, &pk, &cert).unwrap().is_none());
+    let mut modified = cert.clone();
+    modified[8] ^= 1;
+    assert!(v::validate_key(&setup, &pk, &modified).is_err());
+    assert!(v::validate_key(&[0; 96], &pk, &cert).is_err());
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert!(evaluate().is_err())).join().unwrap();
+    });
+    let (other_pk, other_sk) = v::keygen(&setup);
+    let (other_cert, _) = v::certify_key(&setup, &other_pk, &other_sk).unwrap();
+    assert!(v::validate_key(&setup, &other_pk, &other_cert)
+        .unwrap()
+        .is_some());
+    assert!(evaluate().is_err());
 }

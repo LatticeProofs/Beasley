@@ -9,7 +9,7 @@ revision=fde2947ad7d3b9a7ea603711da63739faf26ae21
 
 usage() {
     cat <<'HELP'
-Usage: bash run.sh [--mds|--hash-prg] [--packed|--joint-mask] [--tuned] [--joint-gkr|--aligned] COMMAND [OPTIONS]
+Usage: bash run.sh [--mds|--hash-prg] [--packed|--joint-mask] [--tuned] [--joint-gkr|--aligned] [--nizk-pcs] [--binding-rows] COMMAND [OPTIONS]
   build                  Build the release executable
   demo [--merged]        Verify a fresh transcript and compare with direct Eval
   test                   Run component tests and both protocol suites
@@ -22,7 +22,7 @@ HELP
 
 # Validate before downloading or building. A misspelled mode must never
 # silently select a different exchange.
-export QFRS_MAP=shake96 QFRS_LAYOUT=original QFRS_TUNED=0 QFRS_GKR=separate
+export QFRS_MAP=shake96 QFRS_LAYOUT=original QFRS_TUNED=0 QFRS_GKR=separate QFRS_NIZK=baseline
 while (( $# )); do
     case "$1" in
         --mds|--hash-prg)
@@ -32,6 +32,14 @@ while (( $# )); do
             [[ $QFRS_LAYOUT == original ]] || { usage >&2; exit 2; }
             QFRS_LAYOUT=${1#--} ;;
         --tuned) QFRS_TUNED=1 ;;
+        --nizk-pcs)
+            if [[ $QFRS_NIZK == binding-only ]]; then QFRS_NIZK=binding
+            elif [[ $QFRS_NIZK == baseline ]]; then QFRS_NIZK=pcs
+            else usage >&2; exit 2; fi ;;
+        --binding-rows)
+            if [[ $QFRS_NIZK == pcs ]]; then QFRS_NIZK=binding
+            elif [[ $QFRS_NIZK == baseline ]]; then QFRS_NIZK=binding-only
+            else usage >&2; exit 2; fi ;;
         --joint-gkr|--aligned)
             [[ $QFRS_GKR == separate ]] || { usage >&2; exit 2; }
             QFRS_GKR=${1#--} ;;
@@ -56,6 +64,15 @@ if [[ $QFRS_GKR != separate ]]; then
 fi
 action=${1:-demo}
 if (( $# )); then shift; fi
+if [[ $QFRS_NIZK != baseline ]]; then
+    if [[ $profile != hash-prg-joint-mask-tuned-aligned ]]; then
+        echo 'Use --hash-prg --joint-mask --tuned --aligned with the NIZK profiles' >&2
+        exit 2
+    fi
+    if [[ $QFRS_NIZK != binding-only ]]; then features+=(--features nizk-pcs); fi
+    if [[ $QFRS_NIZK != pcs ]]; then features+=(--features binding-rows); fi
+    profile+="-nizk-$QFRS_NIZK"
+fi
 case "$action" in
     help|-h|--help) usage; exit 0 ;;
     build|test) (( $# == 0 )) || { usage >&2; exit 2; } ;;

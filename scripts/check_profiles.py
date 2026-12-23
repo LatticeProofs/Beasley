@@ -60,7 +60,7 @@ def main():
             raise
     else:
         raise RuntimeError("rank regression went undetected")
-    os.environ["QFRS_TUNED"] = "1"
+    os.environ.update(QFRS_TUNED="1", QFRS_NIZK="baseline")
     print("map layout gkr role k s n t  -log2(rank, opening, overlap)  expected_proof_B")
     for layout in ("original", "packed", "joint-mask"):
         for gkr in ("separate", "joint-gkr", "aligned"):
@@ -72,6 +72,14 @@ def main():
                     size, bounds = inspect(g)
                     print(mapping, layout, gkr, role, g["k"], g["s"], g["n"],
                           g["t"], *bounds, round(size))
+    print("nizk role k s n t  -log2(rank, opening, overlap)  expected_proof_B")
+    for profile in ("pcs", "binding-only", "binding"):
+        os.environ.update(QFRS_NIZK=profile, QFRS_LAYOUT="joint-mask", QFRS_GKR="aligned")
+        bench = runpy.run_path(str(Path(__file__).with_name("bench.py")))
+        for role in bench["PROOF_ROLES"]:
+            g = bench["geometry"](role, "hash-prg")
+            size, bounds = inspect(g)
+            print(profile, role, g["k"], g["s"], g["n"], g["t"], *bounds, round(size))
     print("PASS all tuned profiles satisfy the three integer inequalities")
 
 

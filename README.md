@@ -6,6 +6,10 @@ Beasley is a Rust research implementation of a lattice-based verifiable obliviou
 
 [Communication experiments and acceptance](ACCEPTANCE.md) · [Default protocol](PROTOCOL.md) · [Code guide](DEVELOPMENT.md) · [Earlier baseline](BENCHMARK.md)
 
+## NIZK optimization experiments
+
+[Binding rows, PCS profiles, benchmarks and reproduction](NIZK-OPTIMIZE.md) compare four single-input HashPRG builds. On one CPU the smallest merged proof pair measured 72,960 B at the median. With a validated key the fastest median exchange was 73.11 ms using binding rows alone. The two experimental switches are opt-in. See the [fresh-key and repeated-key data](benchmark/nizk-optimize).
+
 ## HashPRG experiment
 
 [Single-core benchmark and protocol notes](HASHPRG.md) · [360 samples](benchmark/hash-prg-samples.csv) · [Medians, means and p95](benchmark/hash-prg-summary.csv)

@@ -13,6 +13,7 @@ type R<T> = Result<T, String>;
 const HELP: &str = r#"beasley-qfrs (research prototype)
   setup SETUP
   keygen SETUP SERVER_DIR
+  verify-key SETUP PK   (binding-rows only; reads PK.cert)
   [--public-file LOCAL] pre-client SETUP PK CLIENT_DIR PREQ
   [--public-file LOCAL] pre-server SETUP SERVER_DIR PREQ PREP
   [--public-file LOCAL] request SETUP PK CLIENT_DIR PREP INPUT STATE REQUEST
@@ -54,6 +55,27 @@ fn save(path: impl AsRef<Path>, data: &[u8]) -> R<()> {
     f.write_all(data)
         .and_then(|_| f.sync_all())
         .map_err(|e| e.to_string())
+}
+#[cfg(feature = "binding-rows")]
+fn certificate_path(pk: &Path) -> std::path::PathBuf {
+    let mut path = pk.as_os_str().to_os_string();
+    path.push(".cert");
+    path.into()
+}
+
+fn public_key(_setup: &[u8], path: impl AsRef<Path>) -> R<Vec<u8>> {
+    let pk = read(path.as_ref(), q::PK)?;
+    #[cfg(feature = "binding-rows")]
+    {
+        let cert = read(certificate_path(path.as_ref()), v::MAX_PACKET)?;
+        let start = Instant::now();
+        if let Some(t) = v::validate_key(_setup, &pk, &cert)? {
+            let total = start.elapsed().as_secs_f64() * 1e3;
+            stat("validate_certificate", &t);
+            println!("verify_key total_ms={total:.6}");
+        }
+    }
+    Ok(pk)
 }
 fn packet(path: &str) -> R<Vec<u8>> {
     read(path, v::MAX_PACKET)
@@ -123,11 +145,25 @@ fn run(a: &[String]) -> R<()> {
                 .create(d)
                 .map_err(|e| e.to_string())?;
             fs::create_dir(d.join("slots")).map_err(|e| e.to_string())?;
+            #[cfg(feature = "binding-rows")]
+            {
+                let start = Instant::now();
+                let (proof, t) = v::certify_key(&setup, &p, &s)?;
+                let total = start.elapsed().as_secs_f64() * 1e3;
+                stat("create_certificate", &t);
+                println!("prove_key total_ms={total:.6}");
+                save(d.join("public.bin.cert"), &proof)?;
+            }
             save(d.join("secret.bin"), &s)?;
             save(d.join("public.bin"), &p)?;
         }
+        #[cfg(feature = "binding-rows")]
+        ("verify-key", [pk]) => {
+            public_key(&setup, pk)?;
+        }
         ("pre-client", [pk, client, preq]) => {
-            let offline_request = v::pre_client(&setup, &read(pk, q::PK)?, Path::new(client))?;
+            let offline_request =
+                v::pre_client(&setup, &public_key(&setup, pk)?, Path::new(client))?;
             save(preq, &offline_request)?;
             println!("preq_bytes={}", offline_request.len());
         }
@@ -135,7 +171,7 @@ fn run(a: &[String]) -> R<()> {
             let d = Path::new(dir);
             let offline_response = v::pre_server(
                 &setup,
-                &read(d.join("public.bin"), q::PK)?,
+                &public_key(&setup, d.join("public.bin"))?,
                 &read(d.join("secret.bin"), q::SK)?,
                 &d.join("slots"),
                 &packet(preq)?,
@@ -146,7 +182,7 @@ fn run(a: &[String]) -> R<()> {
         ("request", [pk, client, prep, x, state, req]) => {
             let outgoing = v::request(
                 &setup,
-                &read(pk, q::PK)?,
+                &public_key(&setup, pk)?,
                 Path::new(client),
                 &packet(prep)?,
                 &fixed(x)?,
@@ -154,14 +190,19 @@ fn run(a: &[String]) -> R<()> {
             save_request(state, req, v::RAW_REQUEST, outgoing)?;
         }
         ("verify-request", [pk, preq, req]) => {
-            let t = v::verify_request(&setup, &read(pk, q::PK)?, &packet(preq)?, &packet(req)?)?;
+            let t = v::verify_request(
+                &setup,
+                &public_key(&setup, pk)?,
+                &packet(preq)?,
+                &packet(req)?,
+            )?;
             stat("verify1", &t);
         }
         ("blind-eval", [dir, req, resp]) => {
             let d = Path::new(dir);
             let outgoing = v::blind_eval(
                 &setup,
-                &read(d.join("public.bin"), q::PK)?,
+                &public_key(&setup, d.join("public.bin"))?,
                 &read(d.join("secret.bin"), q::SK)?,
                 &d.join("slots"),
                 &packet(req)?,
@@ -169,7 +210,7 @@ fn run(a: &[String]) -> R<()> {
             save_response(resp, v::RAW_RESPONSE, outgoing)?;
         }
         ("verify", [pk, preq, prep, req, resp]) => {
-            let k = read(pk, q::PK)?;
+            let k = public_key(&setup, pk)?;
             let r = packet(req)?;
             let preq = packet(preq)?;
             stat("verify1", &v::verify_request(&setup, &k, &preq, &r)?);
@@ -181,7 +222,7 @@ fn run(a: &[String]) -> R<()> {
         ("finalize", [pk, state, req, resp, out]) => {
             let (y, t) = v::finalize(
                 &setup,
-                &read(pk, q::PK)?,
+                &public_key(&setup, pk)?,
                 &read(state, v::STATE)?,
                 &packet(req)?,
                 &packet(resp)?,
@@ -190,14 +231,14 @@ fn run(a: &[String]) -> R<()> {
             stat("verify2", &t);
         }
         ("merged-request", [pk, x, state, req]) => {
-            let outgoing = m::request(&setup, &read(pk, q::PK)?, &fixed(x)?)?;
+            let outgoing = m::request(&setup, &public_key(&setup, pk)?, &fixed(x)?)?;
             save_request(state, req, m::RAW_REQUEST, outgoing)?;
         }
         ("merged-blind-eval", [dir, req, resp]) => {
             let d = Path::new(dir);
             let outgoing = m::blind_eval(
                 &setup,
-                &read(d.join("public.bin"), q::PK)?,
+                &public_key(&setup, d.join("public.bin"))?,
                 &read(d.join("secret.bin"), q::SK)?,
                 &d.join("slots"),
                 &packet(req)?,
@@ -207,18 +248,23 @@ fn run(a: &[String]) -> R<()> {
         ("merged-verify-request", [pk, req]) => {
             stat(
                 "verify1",
-                &m::verify_request(&setup, &read(pk, q::PK)?, &packet(req)?)?,
+                &m::verify_request(&setup, &public_key(&setup, pk)?, &packet(req)?)?,
             );
         }
         ("merged-verify", [pk, req, resp]) => {
-            let (a, b) = m::verify(&setup, &read(pk, q::PK)?, &packet(req)?, &packet(resp)?)?;
+            let (a, b) = m::verify(
+                &setup,
+                &public_key(&setup, pk)?,
+                &packet(req)?,
+                &packet(resp)?,
+            )?;
             stat("verify1", &a);
             stat("verify2", &b);
         }
         ("merged-finalize", [pk, state, req, resp, out]) => {
             let (y, t) = m::finalize(
                 &setup,
-                &read(pk, q::PK)?,
+                &public_key(&setup, pk)?,
                 &read(state, m::STATE)?,
                 &packet(req)?,
                 &packet(resp)?,
@@ -230,7 +276,7 @@ fn run(a: &[String]) -> R<()> {
             let d = Path::new(dir);
             let y = v::eval(
                 &setup,
-                &read(d.join("public.bin"), q::PK)?,
+                &public_key(&setup, d.join("public.bin"))?,
                 &read(d.join("secret.bin"), q::SK)?,
                 &fixed(x)?,
             )?;

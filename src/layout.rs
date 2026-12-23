@@ -14,7 +14,11 @@ pub(super) const ALL_STATE_BITS: usize = keccak::BLOCKS * STATE_BITS;
 pub(super) const CHI_ROUNDS: usize = keccak::BLOCK_ROUNDS + 11;
 const _: () = assert!(tree::H <= CHI_ROUNDS);
 const SHAKE_BITS: usize = keccak::OUT * 8;
-const SERVER_DEPTH: usize = 17;
+const SERVER_DEPTH: usize = if cfg!(feature = "binding-rows") {
+    16
+} else {
+    17
+};
 const SERVER_ACTIVE: usize = lattice::server::WITNESS;
 const SERVER_CARRY_BITS: usize = 18;
 
@@ -24,6 +28,8 @@ const SERVER_CARRY_BITS: usize = 18;
 pub(super) enum Role {
     Client = 0,
     Server = 1,
+    #[cfg(feature = "binding-rows")]
+    Key = 2,
 }
 
 impl Role {
@@ -32,6 +38,8 @@ impl Role {
         match self {
             Self::Client => INPUT_BITS + ALL_STATE_BITS + lattice::SUFFIX,
             Self::Server => SERVER_ACTIVE,
+            #[cfg(feature = "binding-rows")]
+            Self::Key => lattice::server::KEY_WITNESS,
         }
     }
 
@@ -39,13 +47,15 @@ impl Role {
         match self {
             Self::Client => tree::L,
             Self::Server => SERVER_ACTIVE,
+            #[cfg(feature = "binding-rows")]
+            Self::Key => lattice::server::KEY_WITNESS,
         }
     }
 
     pub(super) const fn bits(self) -> usize {
         let carry_width = match self {
             Self::Client => tree::H,
-            Self::Server => SERVER_CARRY_BITS,
+            _ => SERVER_CARRY_BITS,
         };
         self.otp() + 2 * carry_width
     }
@@ -53,14 +63,14 @@ impl Role {
     pub(super) const fn depth(self) -> usize {
         match self {
             Self::Client => tree::H,
-            Self::Server => SERVER_DEPTH,
+            _ => SERVER_DEPTH,
         }
     }
 
     pub(super) const fn keccak_layers(self) -> usize {
         match self {
             Self::Client => keccak::RC.len(),
-            Self::Server => 0,
+            _ => 0,
         }
     }
 
@@ -122,7 +132,7 @@ impl Role {
 
     /// Map an active bit to its committed position, skipping sponge capacity.
     pub(super) fn address(self, bit: usize) -> usize {
-        if self == Self::Server || bit < INPUT_BITS {
+        if self != Self::Client || bit < INPUT_BITS {
             return bit;
         }
         let offset = bit - INPUT_BITS;

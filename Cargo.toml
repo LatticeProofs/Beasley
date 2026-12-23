@@ -25,6 +25,9 @@ joint-mask = ["packed"]
 tuned = []
 joint-gkr = []
 aligned = ["joint-gkr"]
+# These PCS parameters are fixed for the HashPRG joint layout.
+nizk-pcs = ["hash-prg", "joint-mask", "tuned", "aligned"]
+binding-rows = ["hash-prg", "joint-mask", "tuned", "aligned"]
 
 [dependencies]
 blake3 = "1.8"

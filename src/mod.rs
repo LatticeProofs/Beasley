@@ -76,6 +76,19 @@ const LAYOUT_DOMAIN: &[u8] = if cfg!(feature = "joint-mask") {
 impl Role {
     // Fixed profiles, never read from an untrusted message. The size model
     // includes two masked fingerprints and the expected Merkle frontier.
+    #[cfg(feature = "nizk-pcs")]
+    fn config(self) -> PolygeroConfig {
+        let (k, s, n) = match self {
+            Self::Client => (154, 13, 38316),
+            Self::Server if cfg!(feature = "binding-rows") => (120, 11, 29352),
+            Self::Server => (131, 11, 31948),
+            #[cfg(feature = "binding-rows")]
+            Self::Key => (117, 10, 28172),
+        };
+        PolygeroConfig { k, s, n, t: 33 }
+    }
+
+    #[cfg(not(feature = "nizk-pcs"))]
     fn config(self) -> PolygeroConfig {
         if !cfg!(feature = "tuned") {
             return PolygeroConfig {
@@ -83,6 +96,16 @@ impl Role {
                 s: 12,
                 n: 2443,
                 t: 84,
+            };
+        }
+        // Certificates have the same profile in both binding-row builds.
+        #[cfg(feature = "binding-rows")]
+        if self == Self::Key {
+            return PolygeroConfig {
+                k: 117,
+                s: 10,
+                n: 28172,
+                t: 33,
             };
         }
         // See scripts/check_profiles.py. Each triple passes the upstream
@@ -134,16 +157,30 @@ const DOMAIN: &[u8] =
 impl Role {
     // Only a validated, reconstructed public statement reaches this routine.
     fn project(self, p: &[u8], alpha: [u64; 2], gamma: [u64; 2]) -> Res<(Vec<[u64; 2]>, [u64; 2])> {
-        let request = &p[PK..PK + STATEMENT_BYTES];
+        let request = || &p[PK..PK + STATEMENT_BYTES];
         match self {
-            Role::Client => lattice::project(request, alpha, gamma),
-            Role::Server => {
-                server::project2(&p[..PK], request, &p[PK + STATEMENT_BYTES..], alpha, gamma)
-            }
+            Role::Client => lattice::project(request(), alpha, gamma),
+            #[cfg(feature = "binding-rows")]
+            Role::Key => server::project_key(p, alpha, gamma),
+            Role::Server => server::project2(
+                &p[..PK],
+                request(),
+                &p[PK + STATEMENT_BYTES..],
+                alpha,
+                gamma,
+            ),
         }
     }
 
     fn validate(self, p: &[u8]) -> Res<()> {
+        #[cfg(feature = "binding-rows")]
+        if self == Role::Key {
+            return if p.len() == PK {
+                Ok(())
+            } else {
+                Err("invalid key statement".into())
+            };
+        }
         if p.len() != PK + STATEMENT_BYTES + usize::from(self == Role::Server) * RESPONSE
             || p[..lattice::CK_BYTES] != p[PK..PK + lattice::CK_BYTES]
         {
@@ -196,6 +233,8 @@ fn bits(b: &[u8]) -> impl Iterator<Item = u8> + '_ {
 
 #[derive(Copy, Clone)]
 enum Flow {
+    #[cfg(feature = "binding-rows")]
+    KeyCertificate,
     Split,
     Merged,
 }
@@ -213,10 +252,17 @@ fn session(statement: &[u8], role: Role, flow: Flow) -> Transcript {
         }
     }
     let mut ctx = match flow {
+        #[cfg(feature = "binding-rows")]
+        Flow::KeyCertificate => [b"BQFRS/key-certificate/v1\0".as_slice(), DOMAIN].concat(),
         Flow::Split => DOMAIN.to_vec(),
         Flow::Merged => [b"BQFRS/one-exchange/v1\0".as_slice(), DOMAIN].concat(),
     };
     ctx.extend_from_slice(LAYOUT_DOMAIN);
+    if cfg!(feature = "binding-rows") {
+        ctx.extend_from_slice(b"/binding-rows/3x5/noise63/v1\0");
+    } else if cfg!(feature = "nizk-pcs") {
+        ctx.extend_from_slice(b"/nizk-pcs/t33/v1\0");
+    }
     // Bind the client proof schedule to both proofs, even though the
     // server's arithmetic relation is identical across the three schedules.
     if cfg!(feature = "aligned") {

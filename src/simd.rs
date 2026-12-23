@@ -529,6 +529,16 @@ pub(super) fn power_rows(c: &[[u64; 2]], t: usize, table: &[u128]) -> Option<Vec
                     segment(&c[128..n], m, m);
                     segment(&c[n..], 0, 0);
                 }
+                62464 => {
+                    // k, three binding errors plus ten v errors, one u error.
+                    segment(&c[..5120], 0, 0);
+                    segment(&c[5120..51712], 7, 6);
+                    segment(&c[51712..], 21, 20);
+                }
+                36352 => {
+                    segment(&c[..25600], 0, 0);
+                    segment(&c[25600..], 7, 6);
+                }
                 72192 => {
                     segment(&c[..25600], 0, 0);
                     segment(&c[25600..61440], 7, 6);
@@ -744,9 +754,13 @@ fn doubling_weight_differential() {
             a = mul(a, a);
         }
     }
-    for n in [MDS_CLIENT_LEN, SHAKE96_CLIENT_LEN, 72192] {
+    for n in [MDS_CLIENT_LEN, SHAKE96_CLIENT_LEN, 72192, 62464, 36352] {
         let mut c = vec![[1u64, q - 2]; n];
-        let regions = if n == 72192 {
+        let regions = if n == 62464 {
+            vec![(5120, 6656, 7, 6), (51712, 512, 21, 20)]
+        } else if n == 36352 {
+            vec![(25600, 1536, 7, 6)]
+        } else if n == 72192 {
             vec![(25600, 5120, 7, 6), (61440, 512, 21, 20)]
         } else {
             let m = if n == MDS_CLIENT_LEN { 64 } else { 96 };

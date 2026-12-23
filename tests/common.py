@@ -5,6 +5,8 @@ import os
 import subprocess
 from pathlib import Path
 
+PROFILE = os.environ.get("QFRS_NIZK", "baseline")
+BINDING = PROFILE in ("binding", "binding-only")
 PK = "a/public.bin"
 OTHER = "b/public.bin"
 Q = 0xFFFFFFFF00000001
@@ -135,7 +137,7 @@ def frontend_fields(front, depth, client, merged):
             fields.append((f"tree cross {layer}", pos + 16 * 2 * layer))
             pos += 16 * (2 * layer + 3)
         fields.extend([("masked tree GKR", otp + 16), ("tree terminal", pos - 16)])
-    check(pos == front + 16 * (CLIENT_MESSAGES if client else 358), "frontend word count")
+    check(pos == front + 16 * (CLIENT_MESSAGES if client else (321 if BINDING else 358)), "frontend word count")
     return fields, otp, pos
 
 
@@ -159,12 +161,17 @@ def mutations(packet, *, client, merged):
         start = PREP + RING if merged else RING
         payload = [("v", 0), ("u", PREP)] if merged else [("u", 0)]
         coefficients = list(payload)
-        depth, carry = 17, 18
+        depth, carry = (16 if BINDING else 17), 18
         rows_base, k_tuned, s_tuned, rows_tuned = 5, 169, 12, 9
 
     # src/wire.rs transmits Z on t..2k, then m and the data rows.
     check(packet[start:start + 8] == b"BQFRS002", "unknown proof header")
-    if TUNED:
+    if PROFILE in ("binding", "pcs"):
+        if client:
+            k, s, t, data_rows = 154, 13, 33, 13
+        else:
+            k, s, t, data_rows = (120, 11, 33, 11) if BINDING else (131, 11, 33, 11)
+    elif TUNED:
         k, s, t, data_rows = k_tuned, s_tuned, 50, rows_tuned
     else:
         k, s, t, data_rows = 349, 12, 84, rows_base
@@ -237,6 +244,23 @@ class CLI:
         self.accept("keygen", "setup", "a")
         self.accept("keygen", "setup", "b")
         check(Path(PK).read_bytes() != Path(OTHER).read_bytes(), "keys did not differ")
+        if BINDING:
+            self.accept("verify-key", "setup", PK)
+            cert = Path(PK + ".cert").read_bytes()
+            raw = Path(PK).read_bytes()
+            check(len(raw) == 73856 and cert[:8] == b"BQFRS002", "key and certificate format")
+            Path("copy").write_bytes(raw)
+            self.reject("certificate required", "verify-key", "setup", "copy")
+            for bad in (cert[:-1], flip(cert, 8), flip(cert, -1), Path(OTHER + ".cert").read_bytes()):
+                Path("copy.cert").write_bytes(bad)
+                self.reject("altered or unrelated certificate", "verify-key", "setup", "copy")
+            Path("copy.cert").write_bytes(cert)
+            for offset in (96, 61536, 61568, 65664, 69760):
+                Path("copy").write_bytes(flip(raw, offset))
+                self.reject("key not covered by certificate", "verify-key", "setup", "copy")
+            Path("bad.pk.cert").write_bytes(cert)
+            self.reject("setup mismatch", "verify-key", "other.setup", PK)
+            print("PASS key certificate and setup checks", flush=True)
         Path("input").write_bytes(bytes(range(16)))
         ledger()
 
@@ -307,5 +331,8 @@ class CLI:
             # All 16 bytes of b are covered. No offline d fragment or
             # ring-canonicality checks on b exist in this layout.
             expected += 11 if self.merged else 6
+        if BINDING:
+            # Eleven certificate cases; one fewer tree layer (two fields).
+            expected += 11 - 2
         check(self.rejected == expected, f"{flow}: {self.rejected} rejections, expected {expected}")
         print(f"PASS {self.rejected} expected {flow} CLI rejections", flush=True)
