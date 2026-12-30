@@ -112,6 +112,28 @@ pub fn noise_bits(data: &mut Vec<u8>, xs: &[i64], width: usize) {
     }
 }
 
+pub(super) struct RequestMatrix {
+    pub c1: Vec<u8>,
+    pub rows: [Vec<u64>; LIMBS],
+}
+impl RequestMatrix {
+    pub fn new(c1: &[u8]) -> Self {
+        assert_eq!(c1.len(), C1);
+        Self {
+            c1: c1.to_vec(),
+            rows: std::array::from_fn(|i| expand(b"Vr", c1, i, 2 * M * M * N)),
+        }
+    }
+    pub fn transposed(&self, i: usize) -> Vec<u64> {
+        transpose(&self.rows[i], 2 * M, M)
+    }
+}
+
+pub(super) struct CommitmentKey {
+    pub coeff: Vec<u64>,
+    prepared: ring::PreparedMatrix,
+    role: Role,
+}
 impl Role {
     pub(super) fn dimensions(self) -> (usize, usize, usize) {
         match self {
@@ -120,15 +142,9 @@ impl Role {
         }
     }
     /// Fold the public message base into lower rows once, in both algorithms.
-    pub(super) fn matrix(self, pp: &[u8]) -> Vec<u64> {
+    fn matrix(self, seed: &[u8]) -> Vec<u64> {
+        assert_eq!(seed.len(), 32);
         let (rows, k, c) = self.dimensions();
-        let seed = if pp.len() == 32 {
-            pp
-        } else if self == Self::Client {
-            &pp[..32]
-        } else {
-            &pp[32..64]
-        };
         let mut mat = expand(
             if self == Self::Client { b"ck1" } else { b"ck2" },
             seed,
@@ -140,11 +156,22 @@ impl Role {
         }
         mat
     }
-    pub(super) fn commit(self, pp: &[u8], message: &[u8], rho: &[i64]) -> Vec<u8> {
-        let (rows, k, c) = self.dimensions();
+}
+impl CommitmentKey {
+    pub fn new(role: Role, seed: &[u8]) -> Self {
+        let coeff = role.matrix(seed);
+        let prepared = ring::PreparedMatrix::new(QS[0], &coeff, role.dimensions().1);
+        Self {
+            role,
+            coeff,
+            prepared,
+        }
+    }
+    pub fn commit(&self, message: &[u8], rho: &[i64]) -> Vec<u8> {
+        let (rows, k, c) = self.role.dimensions();
         assert_eq!(rho.len(), k * N);
         assert!(message.len() <= rows * c * N);
-        let mut v = ring::apply(QS[0], &self.matrix(pp), &lift(QS[0], rho));
+        let mut v = self.prepared.apply(&lift(QS[0], rho));
         for (i, &bit) in message.iter().enumerate() {
             let j = (NC + i / N / c) * N + i % N;
             v[j] = add(QS[0], v[j], (bit as u64) << (i / N % c));

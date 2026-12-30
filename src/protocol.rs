@@ -8,12 +8,45 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::time::Instant;
 
-pub type Setup = [u8; 64];
+/// The transparent setup is serialized as two 32-byte seeds. A party can
+/// expand both keys once and reuse their coefficient and NTT representations.
+pub struct Setup {
+    seeds: [u8; 64],
+    keys: [CommitmentKey; 2],
+}
+impl Setup {
+    pub fn from_seed(seeds: [u8; 64]) -> Self {
+        let keys = [Role::Client, Role::Server].map(|role| {
+            let start = 32 * role as usize;
+            CommitmentKey::new(role, &seeds[start..start + 32])
+        });
+        Self { seeds, keys }
+    }
+    pub fn to_bytes(&self) -> [u8; 64] {
+        self.seeds
+    }
+    pub(super) fn seed(&self, role: Role) -> &[u8] {
+        let start = 32 * role as usize;
+        &self.seeds[start..start + 32]
+    }
+    pub(super) fn key(&self, role: Role) -> &CommitmentKey {
+        &self.keys[role as usize]
+    }
+}
+
+/// Public precomputations are local to one role. Their defining seeds are
+/// checked against the serialized statement in the common projection path.
+#[derive(Clone, Copy)]
+pub(super) struct Matrices<'a> {
+    pub pp: &'a Setup,
+    pub vr: &'a RequestMatrix,
+}
 pub type Input = [u8; 16];
 pub type Output = [u8; 32];
 pub struct ClientState {
     x: Input,
     r: Vec<i64>,
+    vr: RequestMatrix,
 }
 pub struct Server {
     key: Vec<i64>,
@@ -33,13 +66,13 @@ pub struct Costs {
     pub verify2: u128,
 }
 pub fn setup() -> Setup {
-    random(64).try_into().unwrap()
+    Setup::from_seed(random(64).try_into().unwrap())
 }
 pub fn keygen(pp: &Setup) -> Server {
     let key = sampler::ternary(M * N);
     let rho = sampler::ternary(K2 * N);
     let seed = random(32);
-    let mut pk = Role::Server.commit(pp, &signs(&key), &rho);
+    let mut pk = pp.key(Role::Server).commit(&signs(&key), &rho);
     pk.extend(xof(&[b"Beasley/v1/ROs".as_slice(), &seed].concat(), 32));
     Server {
         key,
@@ -64,12 +97,12 @@ pub fn request(pp: &Setup, x: Input, cost: &mut Costs) -> Res<(ClientState, Vec<
     let planes = signs(&r);
     let mut message_bits = planes.clone();
     message_bits.extend(bits(&x));
-    let c1 = Role::Client.commit(pp, &message_bits, &rho);
+    let c1 = pp.key(Role::Client).commit(&message_bits, &rho);
     let shake = xof(&x, OUT_BITS / 8);
-    let mut req = c1.clone();
+    let vr = RequestMatrix::new(&c1);
+    let mut req = c1;
     for (i, &q) in QS.iter().enumerate() {
-        let vr = expand(b"Vr", &c1, i, 2 * M * M * N);
-        let mut cx = ring::apply(q, &transpose(&vr, 2 * M, M), &lift(q, &r));
+        let mut cx = ring::apply(q, &vr.transposed(i), &lift(q, &r));
         for (a, b) in cx.iter_mut().zip(message(&shake, i)) {
             *a = ring::add(q, *a, b);
         }
@@ -87,12 +120,12 @@ pub fn request(pp: &Setup, x: Input, cost: &mut Costs) -> Res<(ClientState, Vec<
     }
     data.extend(planes);
     data.extend(signs(&rho));
-    let statement = [&pp[..32], &req].concat();
+    let statement = [pp.seed(Role::Client), &req].concat();
     let witness = secret(Role::Client, trace, data)?;
-    let (proof, _) = prove_core(&statement, Role::Client, &witness)?;
+    let (proof, _) = prove_core(&statement, Role::Client, &witness, Matrices { pp, vr: &vr })?;
     cost.prove1 = start.elapsed().as_nanos();
     req.extend(proof);
-    Ok((ClientState { x, r }, req))
+    Ok((ClientState { x, r, vr }, req))
 }
 
 const CAP: u128 = if RNS { 1 << 64 } else { 1 << 32 };
@@ -113,8 +146,9 @@ impl Server {
         let (req, proof) = request.split_at_checked(REQ).ok_or("short request")?;
         let (c1, cx) = req.split_at(C1);
         let start = Instant::now();
-        let statement = [&pp[..32], req].concat();
-        verify_core(&statement, Role::Client, proof)?;
+        let vr = RequestMatrix::new(c1);
+        let statement = [pp.seed(Role::Client), req].concat();
+        verify_core(&statement, Role::Client, proof, Matrices { pp, vr: &vr })?;
         cost.verify1 = start.elapsed().as_nanos();
         if self.count >= CAP {
             return Err("per-key cap reached".into());
@@ -128,9 +162,8 @@ impl Server {
         let ep = sampler::wide(N, LOG_S1);
         let mut response = Vec::with_capacity(RESP);
         for (i, &q) in QS.iter().enumerate() {
-            let vr = expand(b"Vr", c1, i, 2 * M * M * N);
             let key = lift(q, &self.key);
-            let mut vals = ring::apply(q, &vr, &key);
+            let mut vals = ring::apply(q, &vr.rows[i], &key);
             let row = decode(&cx[i * M * POLY..(i + 1) * M * POLY], q)?;
             vals.extend(ring::apply(q, &row, &key));
             for (v, &noise) in vals.iter_mut().zip(e.iter().chain(&ep)) {
@@ -146,8 +179,9 @@ impl Server {
             noise_bits(&mut data, &e, 8);
             noise_bits(&mut data, &ep, WIDE);
             let witness = secret(Role::Server, Vec::new(), data)?;
-            let statement = [&pp[32..], &self.pk[..C2], req, &response].concat();
-            let (proof, _) = prove_core(&statement, Role::Server, &witness)?;
+            let statement = [pp.seed(Role::Server), &self.pk[..C2], req, &response].concat();
+            let (proof, _) =
+                prove_core(&statement, Role::Server, &witness, Matrices { pp, vr: &vr })?;
             cost.prove2 = start.elapsed().as_nanos();
             response.extend(proof);
         }
@@ -185,13 +219,13 @@ pub fn finalize(
     if verify {
         let start = Instant::now();
         let stmt = [
-            &pp[32..],
+            pp.seed(Role::Server),
             &pk[..C2],
             req.get(..REQ).ok_or("short request")?,
             data,
         ]
         .concat();
-        verify_core(&stmt, Role::Server, proof)?;
+        verify_core(&stmt, Role::Server, proof, Matrices { pp, vr: &st.vr })?;
         cost.verify2 = start.elapsed().as_nanos();
     } else if !proof.is_empty() {
         return Err("unexpected data in semi-honest reply".into());

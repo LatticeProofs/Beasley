@@ -297,7 +297,7 @@ mod tests {
 }
 
 /// Keccak-f inputs to chi in raw lane form, plus one output layer for the
-/// commitment. Raw lanes let the first two block rounds operate on bits.
+/// commitment. Raw lanes let the first three block rounds operate on bits.
 pub fn packed_trace(x: &[u8; 16]) -> (Vec<Vec<[u64; 25]>>, Vec<u8>) {
     let mut rows: Vec<_> = (0..24).map(|_| Vec::with_capacity(BLOCKS)).collect();
     let mut last = vec![0; LAYER];
@@ -322,14 +322,19 @@ pub fn packed_trace(x: &[u8; 16]) -> (Vec<Vec<[u64; 25]>>, Vec<u8>) {
     (rows, last)
 }
 
-/// Expand groups after two block challenges. This uses fixed addresses
+/// Expand groups after three block challenges. This uses fixed addresses
 /// for every bit, including the last incomplete group and its missing rows.
-pub(super) fn expand(rows: &[[u64; 25]], x: u128, y: u128) -> Vec<u128> {
+pub(super) fn expand(rows: &[[u64; 25]], x: u128, y: u128, z: u128) -> Vec<u128> {
     let xy = crate::mul(x, y);
-    let basis = [1 ^ x ^ y ^ xy, x ^ xy, y ^ xy, xy];
-    let mut out = vec![0; rows.len().div_ceil(4) * 1600];
-    for (g, dst) in rows.chunks(4).zip(out.chunks_exact_mut(1600)) {
-        let a: [&[u64; 25]; 4] = std::array::from_fn(|i| g.get(i).unwrap_or(&[0; 25]));
+    let low = [1 ^ x ^ y ^ xy, x ^ xy, y ^ xy, xy];
+    let mut basis = [0; 8];
+    for i in 0..4 {
+        basis[i + 4] = crate::mul(low[i], z);
+        basis[i] = low[i] ^ basis[i + 4];
+    }
+    let mut out = vec![0; rows.len().div_ceil(8) * 1600];
+    for (g, dst) in rows.chunks(8).zip(out.chunks_exact_mut(1600)) {
+        let a: [&[u64; 25]; 8] = std::array::from_fn(|i| g.get(i).unwrap_or(&[0; 25]));
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx512f") {
             // SAFETY: checked the CPU, and each lane has 64 output elements.
@@ -341,9 +346,9 @@ pub(super) fn expand(rows: &[[u64; 25]], x: u128, y: u128) -> Vec<u128> {
     out
 }
 
-fn expand_scalar(a: [&[u64; 25]; 4], basis: &[u128; 4], dst: &mut [u128]) {
+fn expand_scalar(a: [&[u64; 25]; 8], basis: &[u128; 8], dst: &mut [u128]) {
     for (i, v) in dst.iter_mut().enumerate() {
-        *v = (0..4).fold(0, |acc, k| {
+        *v = (0..8).fold(0, |acc, k| {
             acc ^ (basis[k] & 0u128.wrapping_sub(((a[k][i / 64] >> (i % 64)) & 1) as u128))
         });
     }
@@ -351,20 +356,23 @@ fn expand_scalar(a: [&[u64; 25]; 4], basis: &[u128; 4], dst: &mut [u128]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn expand_vector(a: [&[u64; 25]; 4], basis: &[u128; 4], dst: &mut [u128; 1600]) {
+unsafe fn expand_vector(a: [&[u64; 25]; 8], basis: &[u128; 8], dst: &mut [u128; 1600]) {
     use std::arch::x86_64::*;
     let b = basis.map(|v| _mm512_broadcast_i32x4(_mm_set_epi64x((v >> 64) as i64, v as i64)));
-    let masks = _mm512_set_epi64(8, 8, 4, 4, 2, 2, 1, 1);
     for j in 0..25 {
+        // Broadcast each lane once. Move a four-bit window across all
+        // eight rows in lockstep, keeping every source access sequential.
+        let words = a.map(|row| _mm512_set1_epi64(row[j] as i64));
+        let mut masks = _mm512_set_epi64(8, 8, 4, 4, 2, 2, 1, 1);
         for shift in (0..64).step_by(4) {
             let mut t = _mm512_setzero_si512();
-            for k in 0..4 {
-                let flags =
-                    _mm512_test_epi64_mask(_mm512_set1_epi64((a[k][j] >> shift) as i64), masks);
+            for k in 0..8 {
+                let flags = _mm512_test_epi64_mask(words[k], masks);
                 t = _mm512_mask_xor_epi64(t, flags, t, b[k]);
             }
             // SAFETY: j<25 and shift<=60, exactly four consecutive u128s.
             unsafe { _mm512_storeu_si512(dst.as_mut_ptr().add(j * 64 + shift).cast(), t) };
+            masks = _mm512_slli_epi64::<4>(masks);
         }
     }
 }
@@ -383,21 +391,23 @@ fn packed_trace_and_expansion_agree_with_full_trace() {
             }
         }
     }
-    for (x, y) in [
-        (0, 1),
-        (1, 0),
-        (u128::MAX, 0),
+    for (x, y, z) in [
+        (0, 1, 0),
+        (1, 0, 1),
+        (u128::MAX, 0, 0),
         (
             0x6d72e87ac13d4f5ad06c661a4819fa10,
             0x15ce861b92ba07c7bdd6efe44bba3203,
+            0x482c062797c678a52c0d2a671bc62183,
         ),
     ] {
-        let data = expand(&packed[0], x, y);
+        let data = expand(&packed[0], x, y, z);
         let [a, _, _] = chi_inputs(&dense[0]);
         for (i, &v) in data.iter().enumerate() {
-            let bit = |k: usize| a[(4 * (i / 1600) + k) * STRIDE + i % 1600] as u128;
+            let bit = |k: usize| a[(8 * (i / 1600) + k) * STRIDE + i % 1600] as u128;
             let pair = |k: usize| bit(k) ^ crate::mul(bit(k) ^ bit(k + 1), x);
-            assert_eq!(v, pair(0) ^ crate::mul(pair(0) ^ pair(2), y));
+            let four = |k: usize| pair(k) ^ crate::mul(pair(k) ^ pair(k + 2), y);
+            assert_eq!(v, four(0) ^ crate::mul(four(0) ^ four(4), z));
         }
     }
 }

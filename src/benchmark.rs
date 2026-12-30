@@ -3,7 +3,7 @@
 use super::{packing, params::*, protocol::*, random, verify_core, Res, Role};
 use std::time::Instant;
 
-const HEADER:&str="preset,m,schedule,trial,request_ns,blindeval_ns,finalize_ns,prove1_ns,verify1_ns,lattice_ns,prove2_ns,verify2_ns,semi_blindeval_ns,eval_ns,pi1_bytes,pi2_bytes,request_bytes,response_bytes,semi_response_bytes,verified,pk_bytes,raw_request_bytes,raw_response_bytes,semi_request_bytes,semi_pi1_bytes";
+const HEADER:&str="preset,m,schedule,trial,request_ns,blindeval_ns,finalize_ns,prove1_ns,verify1_ns,lattice_ns,prove2_ns,verify2_ns,semi_blindeval_ns,eval_ns,setup_ns,keygen_ns,pi1_bytes,pi2_bytes,request_bytes,response_bytes,semi_response_bytes,verified,pk_bytes,raw_request_bytes,raw_response_bytes,semi_request_bytes,semi_pi1_bytes";
 
 fn profile() -> Res<()> {
     for role in [Role::Client, Role::Server] {
@@ -25,8 +25,12 @@ fn profile() -> Res<()> {
 }
 
 fn trial(number: usize, tests: bool) -> Res<()> {
+    let now = Instant::now();
     let pp = setup();
+    let tsu = now.elapsed().as_nanos();
+    let now = Instant::now();
     let mut server = keygen(&pp);
+    let tkg = now.elapsed().as_nanos();
     let pk = server.public_key().to_vec();
     let x: Input = random(16).try_into().unwrap();
     let mut cost = Costs::default();
@@ -70,14 +74,27 @@ fn trial(number: usize, tests: bool) -> Res<()> {
             Err(e) if e != "repeated commitment" && e != "per-key cap reached" => {}
             _ => return Err("modified client proof did not fail verification".into()),
         }
-        let mut stmt = [&pp[32..], &pk[..C2], &req[..REQ], &reply[..RESP]].concat();
+        let restored = Setup::from_seed(pp.to_bytes());
+        let vr = super::encoding::RequestMatrix::new(&req[..C1]);
+        let matrices = Matrices {
+            pp: &restored,
+            vr: &vr,
+        };
+        let mut stmt = [
+            pp.seed(Role::Server),
+            &pk[..C2],
+            &req[..REQ],
+            &reply[..RESP],
+        ]
+        .concat();
         let mut modified = reply[RESP..].to_vec();
         *modified.last_mut().unwrap() ^= 1;
-        if verify_core(&stmt, Role::Server, &modified).is_ok() {
+        verify_core(&stmt, Role::Server, &reply[RESP..], matrices)?;
+        if verify_core(&stmt, Role::Server, &modified, matrices).is_ok() {
             return Err("modified server proof accepted".into());
         }
         stmt[32 + C2 + C1] ^= 1;
-        if verify_core(&stmt, Role::Server, &reply[RESP..]).is_ok() {
+        if verify_core(&stmt, Role::Server, &reply[RESP..], matrices).is_ok() {
             return Err("changed statement accepted".into());
         }
         test_cap(&mut server, &pp, &req)?;
@@ -95,6 +112,8 @@ fn trial(number: usize, tests: bool) -> Res<()> {
             cost.verify2,
             ts,
             te,
+            tsu,
+            tkg,
         ];
         let fields = times.map(|t| t.to_string()).join(",");
         println!(

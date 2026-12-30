@@ -34,6 +34,78 @@ fn fold_scalar(v: &mut Vec<u128>, x: u128) {
     v.truncate(v.len() / 2);
 }
 
+/// Fold high-address pairs directly in place, treating the omitted
+/// right suffix as one. The two half-slices do not overlap.
+pub(super) fn fold_halves(v: &mut Vec<u128>, cut: usize, r: u128) {
+    let (lo, hi) = v.split_at_mut(cut);
+    assert!(hi.len() <= cut);
+    let (a, tail) = lo.split_at_mut(hi.len());
+    for (left, right) in [(a, hi as &[u128]), (tail, &[])] {
+        let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if left.len() >= 4 && available() {
+            done = left.len() & !3;
+            // SAFETY: disjoint halves, with either a matching high slice
+            // or a constant one, CPU features checked and full vectors only.
+            unsafe {
+                if right.is_empty() {
+                    x86::fold_halves::<true>(&mut left[..done], &[], r)
+                } else {
+                    x86::fold_halves::<false>(&mut left[..done], &right[..done], r)
+                }
+            }
+        }
+        for i in done..left.len() {
+            left[i] ^= mul(left[i] ^ right.get(i).copied().unwrap_or(1), r);
+        }
+    }
+    v.truncate(cut);
+}
+
+/// Evaluate a family of sibling products at zero, one and infinity
+/// without transposing the full layer. Omitted high siblings equal one.
+pub(super) fn half_products(
+    b: &[u128],
+    c: &[u128],
+    hi_b: &[u128],
+    hi_c: &[u128],
+    weights: &[u128],
+) -> [u128; 3] {
+    let n = hi_b.len();
+    assert_eq!(b.len(), c.len());
+    assert_eq!(b.len(), weights.len());
+    assert_eq!(n, hi_c.len());
+    let mut result = [0; 3];
+    for (lo, end) in [(0, n), (n, b.len())] {
+        let mut start = lo;
+        #[cfg(target_arch = "x86_64")]
+        if end - lo >= 4 && available() {
+            start += (end - lo) & !3;
+            let (lb, lc, w) = (&b[lo..start], &c[lo..start], &weights[lo..start]);
+            // SAFETY: lengths of all nonconstant inputs match and are
+            // multiples of four. The high suffix uses no data loads.
+            let sums = unsafe {
+                if end == n {
+                    x86::half_products::<false>(lb, lc, &hi_b[..start], &hi_c[..start], w)
+                } else {
+                    x86::half_products::<true>(lb, lc, &[], &[], w)
+                }
+            };
+            for j in 0..3 {
+                result[j] ^= sums[j];
+            }
+        }
+        for i in start..end {
+            let x = hi_b.get(i).copied().unwrap_or(1);
+            let y = hi_c.get(i).copied().unwrap_or(1);
+            result[0] ^= mul(weights[i], mul(b[i], c[i]));
+            result[1] ^= mul(weights[i], mul(x, y));
+            result[2] ^= mul(weights[i], mul(x ^ b[i], y ^ c[i]));
+        }
+    }
+    result
+}
+
 /// Constant and leading coefficient of F(z)+D(z)G(z). The incoming
 /// claim determines the remaining coefficient. The middle slot is unused.
 pub(super) fn wire_quadratic(f: &[u128], d: &[u128], g: &[u128]) -> [u128; 3] {
@@ -239,6 +311,72 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    pub(super) unsafe fn fold_halves<const UNIT: bool>(lo: &mut [u128], hi: &[u128], r: u128) {
+        let scalar = splat(r);
+        for i in (0..lo.len()).step_by(4) {
+            // SAFETY: the caller provides four complete elements in lo
+            // and hi, unless UNIT replaces every hi load by a public one.
+            unsafe {
+                let p = lo.as_mut_ptr().add(i);
+                let x = _mm512_loadu_si512(p.cast());
+                let y = if UNIT {
+                    splat(1)
+                } else {
+                    _mm512_loadu_si512(hi.as_ptr().add(i).cast())
+                };
+                _mm512_storeu_si512(p.cast(), xor(x, reduce(product(xor(x, y), scalar))));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    pub(super) unsafe fn half_products<const UNIT: bool>(
+        b: &[u128],
+        c: &[u128],
+        hi_b: &[u128],
+        hi_c: &[u128],
+        w: &[u128],
+    ) -> [u128; 3] {
+        let zero = _mm512_setzero_si512();
+        let mut acc = [Product(zero, zero, zero); 3];
+        let mut units = zero;
+        for i in (0..w.len()).step_by(4) {
+            // SAFETY: four elements in each slice at i; the two optional
+            // high slices are read only in a complete, nonconstant group.
+            unsafe {
+                let x = _mm512_loadu_si512(b.as_ptr().add(i).cast());
+                let y = _mm512_loadu_si512(c.as_ptr().add(i).cast());
+                let weight = _mm512_loadu_si512(w.as_ptr().add(i).cast());
+                acc[0] = sum(acc[0], product(weight, reduce(product(x, y))));
+                if UNIT {
+                    // (x + 1)(y + 1) = xy + 1 + x + y. The first
+                    // two terms already contribute to the endpoints.
+                    units = xor(units, weight);
+                    acc[2] = sum(acc[2], product(weight, xor(x, y)));
+                } else {
+                    let p = _mm512_loadu_si512(hi_b.as_ptr().add(i).cast());
+                    let q = _mm512_loadu_si512(hi_c.as_ptr().add(i).cast());
+                    acc[1] = sum(acc[1], product(weight, reduce(product(p, q))));
+                    acc[2] = sum(
+                        acc[2],
+                        product(weight, reduce(product(xor(x, p), xor(y, q)))),
+                    );
+                }
+            }
+        }
+        let at_one = if UNIT {
+            // SAFETY: exactly four GF(2^128) elements in a 512-bit vector.
+            let [p, q, r, s]: [u128; 4] = unsafe { std::mem::transmute(units) };
+            p ^ q ^ r ^ s
+        } else {
+            total(acc[1])
+        };
+        let at_zero = total(acc[0]);
+        let extra = if UNIT { at_zero ^ at_one } else { 0 };
+        [at_zero, at_one, total(acc[2]) ^ extra]
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn outer(block: &[u128], wire: &[u128]) -> Vec<u128> {
         let mut out = vec![0; block.len().checked_mul(wire.len()).unwrap()];
         for (row, &b) in out.chunks_exact_mut(wire.len()).zip(block) {
@@ -342,6 +480,43 @@ mod x86 {
         }
     }
 
+    /// Combine all three extension coordinates in one unreduced sum.
+    /// The field product is linear in each argument, so only the sum
+    /// needs reducing before multiplication by the pair weights.
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    pub(super) unsafe fn project_three(
+        a: &mut [u128],
+        b: &[u128],
+        c: &[u128],
+        base: &[u128],
+        scalars: [u128; 3],
+        beta: u128,
+    ) {
+        let [sx, sy, sz] = scalars.map(|s| splat(s));
+        let beta = splat(beta);
+        for i in (0..a.len()).step_by(8) {
+            // SAFETY: checked groups of eight coordinates, four base entries.
+            unsafe {
+                let w = _mm512_loadu_si512(base.as_ptr().add(i / 2).cast());
+                let odd = reduce(product(w, beta));
+                let lo =
+                    _mm512_permutex2var_epi64(w, _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0), odd);
+                let hi =
+                    _mm512_permutex2var_epi64(w, _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4), odd);
+                for (pos, weight) in [(i, lo), (i + 4, hi)] {
+                    let x = _mm512_loadu_si512(a.as_ptr().add(pos).cast());
+                    let y = _mm512_loadu_si512(b.as_ptr().add(pos).cast());
+                    let z = _mm512_loadu_si512(c.as_ptr().add(pos).cast());
+                    let folded = reduce(sum(product(x, sx), sum(product(y, sy), product(z, sz))));
+                    _mm512_storeu_si512(
+                        a.as_mut_ptr().add(pos).cast(),
+                        reduce(product(folded, weight)),
+                    );
+                }
+            }
+        }
+    }
+
     #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn add_scaled(target: &mut [u128], src: &[u128], lambda: u128) {
         let lambda = splat(lambda);
@@ -396,6 +571,39 @@ mod x86 {
             v.set_len(offset + c.len());
         }
     }
+    /// Check every doubling relation before entering the recurrence.
+    /// Overlap the last full vector with its predecessor on odd widths.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn doubles(c: &[u64], q: u64, stride: usize, bits: usize) -> bool {
+        assert!(bits >= 9 && bits <= stride);
+        let half = _mm512_set1_epi64((q / 2) as i64);
+        let modulus = _mm512_set1_epi64(q as i64);
+        for row in c.chunks_exact(stride) {
+            let mut start = 0;
+            loop {
+                // SAFETY: 0 <= start <= bits - 9. Both reads end at or
+                // before the final bit of the current row.
+                let (a, b) = unsafe {
+                    (
+                        _mm512_loadu_si512(row.as_ptr().add(start).cast()),
+                        _mm512_loadu_si512(row.as_ptr().add(start + 1).cast()),
+                    )
+                };
+                let overflow = _mm512_cmpgt_epu64_mask(a, half);
+                let twice = _mm512_add_epi64(a, a);
+                let reduced = _mm512_mask_sub_epi64(twice, overflow, twice, modulus);
+                if _mm512_cmpneq_epi64_mask(reduced, b) != 0 {
+                    return false;
+                }
+                if start == bits - 9 {
+                    break;
+                }
+                start = (start + 8).min(bits - 9);
+            }
+        }
+        true
+    }
+
     // Parallel recurrence for a public vector of doubling rows. The
     // coefficient columns have already been checked for this exact pattern.
     #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
@@ -489,14 +697,21 @@ mod x86 {
 // correction. All other entries take the generic fixed-base table path.
 #[cfg(target_arch = "x86_64")]
 fn doubles(c: &[u64], q: u64, stride: usize, bits: usize) -> bool {
-    c.len() % (stride * 16) == 0
-        && c.chunks_exact(stride).all(|r| {
-            r[..bits].windows(2).all(|x| {
-                x[0].wrapping_mul(2)
-                    .wrapping_sub(q * ((x[0] > q / 2) as u64))
-                    == x[1]
-            })
+    if c.len() % (stride * 16) != 0 {
+        return false;
+    }
+    if bits >= 9 && available() {
+        // SAFETY: feature detected, all rows are complete, and the
+        // kernel checks the width against the row length before loads.
+        return unsafe { x86::doubles(c, q, stride, bits) };
+    }
+    c.chunks_exact(stride).all(|r| {
+        r[..bits].windows(2).all(|x| {
+            x[0].wrapping_mul(2)
+                .wrapping_sub(q * ((x[0] > q / 2) as u64))
+                == x[1]
         })
+    })
 }
 
 pub(super) fn power_rows(c: &[u64], table: &[u128], q: u64, neg_power: u128) -> Option<Vec<u128>> {
@@ -563,6 +778,67 @@ pub(super) fn project_leaves(
             mul(base[i / 2], beta)
         };
         left[i] = mul(w, left[i] ^ mul(left[i] ^ right[i], high));
+    }
+}
+
+pub(super) fn project_three(
+    a: &mut [u128],
+    b: &[u128],
+    c: &[u128],
+    base: &[u128],
+    scalars: [u128; 3],
+    beta: u128,
+) {
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), c.len());
+    assert!(base.len() >= a.len().div_ceil(2));
+    let mut start = 0;
+    #[cfg(target_arch = "x86_64")]
+    if available() {
+        start = a.len() & !7;
+        // SAFETY: checked lengths, full groups, and required CPU features.
+        unsafe { x86::project_three(&mut a[..start], b, c, base, scalars, beta) };
+    }
+    for i in start..a.len() {
+        let sum = mul(a[i], scalars[0]) ^ mul(b[i], scalars[1]) ^ mul(c[i], scalars[2]);
+        let w = if i % 2 == 0 {
+            base[i / 2]
+        } else {
+            mul(base[i / 2], beta)
+        };
+        a[i] = mul(w, sum);
+    }
+}
+
+#[test]
+fn fused_rns_projection_matches_separate_coordinates() {
+    for n in [1, 4, 7, 8, 9, 15, 16, 33, 57, 1024, 65537] {
+        let mut seed = 0x9d7f993e69f09b3ec42717321bfa86bdu128;
+        let mut generate = || {
+            seed ^= seed << 11;
+            seed ^= seed >> 13;
+            seed ^= seed << 37;
+            seed
+        };
+        let mut a = (0..n).map(|_| generate()).collect::<Vec<_>>();
+        let b = (0..n).map(|_| generate()).collect::<Vec<_>>();
+        let c = (0..n).map(|_| generate()).collect::<Vec<_>>();
+        let base = (0..n).map(|_| generate()).collect::<Vec<_>>();
+        let beta = generate();
+        let scalars = [generate(), generate(), generate()];
+        let mut expected = vec![0; n];
+        for (column, k) in [&a, &b, &c].into_iter().zip(scalars) {
+            for i in 0..n {
+                let pair = if i % 2 == 0 {
+                    base[i / 2]
+                } else {
+                    mul(beta, base[i / 2])
+                };
+                expected[i] ^= mul(column[i], mul(pair, k));
+            }
+        }
+        project_three(&mut a, &b, &c, &base, scalars, beta);
+        assert_eq!(a, expected);
     }
 }
 
@@ -772,6 +1048,16 @@ fn doubling_weight_differential() {
         // SAFETY: complete input, supported features and full lookup table.
         unsafe { x86::power_rows(&c, &table, &mut expected) };
         assert_eq!(power_rows(&c, &table, q, neg_power).unwrap(), expected);
+        for j in [1, width / 2, width - 1] {
+            c[offset + j] ^= 1;
+            assert!(!doubles(
+                &c[offset..offset + M * 512 * width],
+                q,
+                width,
+                width
+            ));
+            c[offset + j] ^= 1;
+        }
     }
 }
 
@@ -814,24 +1100,43 @@ pub(super) fn trimmed_cubic(
     delta: u128,
 ) -> [u128; 3] {
     let dense = 2usize << point.len();
-    if b.len() == dense {
-        return tree_cubic(b, c, &tensor(point, None), lo, delta);
-    }
     assert_eq!(b.len(), c.len());
-    assert_eq!(b.len() % (T * 2), 0);
-    let stride = b.len() / T;
-    let (low, high) = point.split_at(point.len() - TREE_AXES);
-    let base = tensor(low, None);
-    let weights = &base[..stride / 2];
-    let live_mass = weights.iter().fold(0, |acc, &w| acc ^ w);
+    let (groups, local) = if b.len() == dense {
+        if point.len() <= 10 {
+            return tree_cubic(b, c, &tensor(point, None), lo, delta);
+        }
+        (1, point.len())
+    } else {
+        assert_eq!(b.len() % (T * 2), 0);
+        (T, point.len() - TREE_AXES)
+    };
+    // Reuse the low equality weights across all rows and trees.
+    // Each row spans at most 1,024 sibling pairs.
+    let (low, high) = point.split_at(local.min(10));
+    let weights = tensor(low, None);
+    let factors = tensor(high, None);
+    let width = weights.len();
+    let stride = 1 << (local - low.len());
+    let pairs = b.len() / (2 * groups);
+    let tail = if pairs % width == 0 {
+        1
+    } else {
+        weights[..pairs % width].iter().fold(0, |sum, &x| sum ^ x)
+    };
     let mut result = [lo, delta, 0];
-    for (t, &w) in tensor(high, None)[..T].iter().enumerate() {
-        let range = t * stride..(t + 1) * stride;
-        let mut term = tree_cubic(&b[range.clone()], &c[range], weights, lo, delta);
-        term[0] ^= mul(lo, live_mass);
-        term[1] ^= mul(delta, live_mass);
-        for i in 0..3 {
-            result[i] ^= mul(w, term[i]);
+    for group in 0..groups {
+        for row in 0..pairs.div_ceil(width) {
+            let n = width.min(pairs - row * width);
+            let start = 2 * (group * pairs + row * width);
+            let range = start..start + 2 * n;
+            let mut term = tree_cubic(&b[range.clone()], &c[range], &weights[..n], lo, delta);
+            let mass = if n == width { 1 } else { tail };
+            term[0] ^= mul(lo, mass);
+            term[1] ^= mul(delta, mass);
+            let factor = factors[group * stride + row];
+            for i in 0..3 {
+                result[i] ^= mul(factor, term[i]);
+            }
         }
     }
     result
@@ -846,7 +1151,7 @@ fn trimmed_rounds_match_all_unit_tails() {
         z ^= z << 43;
         z
     };
-    for (width, live) in [(8192usize, 4096usize), (16384, 12288)] {
+    for (width, live) in [(8192usize, 4096usize), (8192, 5248), (16384, 12288)] {
         let dense = width * TREE_COUNT;
         let span = live * T;
         let mut b: Vec<_> = (0..span).map(|_| next()).collect();

@@ -13,6 +13,13 @@ The runner compiles each profile with the pinned dependency, Cargo's release pro
 
 Each configuration uses the matching Table 2 client and server Polygero profiles with 50 queries. The executable checks both word counts, including the two masked fingerprints. Rank 6 has only the JointAligned profile in the paper. The additional rank-5 Separate run is kept in its own CSV so that the six Table 5 rows can be regenerated directly.
 
+## Implementation and timing boundaries
+
+- The client and server use the same public setup. Setup expands the two 32-byte seeds into commitment keys and precomputes their NTTs. The program records this work and key generation separately in `setup_ns` and `keygen_ns`. Neither enters the online totals.
+- Each party independently expands the request matrix from the transmitted commitment. Request keeps its public matrix in the client state until Finalize. The server expands its own copy inside the client verification timer and uses it for the ring product and the server proof. No party reuses a secret, challenge, mask or proof across trials.
+- The x86-64 fast paths use AVX-512 for packed Keccak data and VPCLMULQDQ for binary field products. The aligned tree folds contiguous halves in transcript order. Tests compare these kernels against scalar or dense calculations. NTT tests compare all three primes against direct negacyclic convolution.
+- On glibc the launcher sets `MALLOC_MMAP_THRESHOLD_=33554432` and `MALLOC_TRIM_THRESHOLD_=268435456` in the protocol processes. This allows the allocator to reuse large temporary buffers. The settings are included in the run manifest. CPU affinity applies to the protocol after compilation. No exclusive reservation of the physical core is assumed.
+
 ## One trial
 
 1. Generate new public parameters, a server key, an empty replay set and a uniform 128-bit input. Start a fresh transcript and draw fresh proof randomness for each proof.
@@ -20,7 +27,7 @@ Each configuration uses the matching Table 2 client and server Polygero profiles
 3. Time direct Eval on the same key and input. Generate an independent request for that input, time the semi-honest BlindEval with the second proof omitted and finalize it separately. Count the actual second request and response for this measurement.
 4. Require both client outputs to equal direct Eval. Replay the first request and require rejection. This replay, key generation, setup, consistency checks and additional client work for the semi-honest exchange are outside the three main phase timings. The program aborts on a failed check.
 
-Each process performs three warm-ups followed by ten recorded trials. The trial loop excludes network latency, TLS and persistent storage. Component timers are nested in their phase timers. The server lattice timer includes sampling, matrix expansion, ring products and response encoding. The prototype serializes messages in memory. The timing is elapsed time on a pinned core.
+Each process performs three warm-ups followed by ten recorded trials. The trial loop excludes network latency, TLS and persistent storage. Component timers are nested in their phase timers. The server lattice timer includes sampling, ring products and response encoding. The prototype serializes messages in memory. The timing is elapsed time on a pinned core.
 
 ## From CSV to tables
 

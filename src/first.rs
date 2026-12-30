@@ -1,4 +1,4 @@
-//! Prover-only packed chi reductions. The first two sumcheck variables
+//! Prover-only packed chi reductions. The first three sumcheck variables
 //! index blocks, not wires. All memory indices depend on public dimensions.
 use crate::mul;
 type Row = [u64; 25];
@@ -35,8 +35,8 @@ impl Dot {
 
     fn apply<const N: usize>(&self, rows: &[Row; N]) -> [u128; N] {
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq") {
-            // SAFETY: both features checked. Each half is exactly 64 bytes.
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: CPU feature checked. Each half is exactly 64 bytes.
             return unsafe { self.vector(rows) };
         }
         self.scalar(rows)
@@ -57,20 +57,25 @@ impl Dot {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f")]
     unsafe fn vector<const N: usize>(&self, rows: &[Row; N]) -> [u128; N] {
         use std::arch::x86_64::*;
         let mut sum = [[_mm512_setzero_si512(); 2]; N];
+        // Each little-endian lane is eight consecutive eight-bit masks.
+        // The bits select only the XOR lanes, never a memory address.
+        let packed: [&[u8; 200]; N] = std::array::from_fn(|k| {
+            // SAFETY: x86_64 is little-endian. Each row is exactly 200
+            // initialized bytes, and the borrowed arrays remain immutable.
+            unsafe { &*rows[k].as_ptr().cast::<[u8; 200]>() }
+        });
         for (j, w) in self.wires.iter().enumerate() {
             // SAFETY: full-width, unaligned loads of public weights.
             let lo = unsafe { _mm512_loadu_si512(w[0].as_ptr().cast()) };
             let hi = unsafe { _mm512_loadu_si512(w[1].as_ptr().cast()) };
             for k in 0..N {
-                let bits = (rows[k][j / 8] >> (8 * (j % 8))) as u8;
-                // The bits select register lanes only. 0x78 computes a ^ (b & c).
-                let m = _mm512_movm_epi64(bits);
-                sum[k][0] = _mm512_ternarylogic_epi64::<0x78>(sum[k][0], m, lo);
-                sum[k][1] = _mm512_ternarylogic_epi64::<0x78>(sum[k][1], m, hi);
+                let mask = packed[k][j];
+                sum[k][0] = _mm512_mask_xor_epi64(sum[k][0], mask, sum[k][0], lo);
+                sum[k][1] = _mm512_mask_xor_epi64(sum[k][1], mask, sum[k][1], hi);
             }
         }
         let mut out = [0; N];
@@ -148,8 +153,44 @@ pub(super) fn second(
     out
 }
 
+/// The third round still needs only the leading coefficient for each pair.
+/// For each group of eight, take the difference along the third axis.
+/// The homogeneous chi projection on this difference is quadratic in
+/// both earlier challenges. Evaluate its three triples on packed lanes.
+pub(super) fn third(
+    a: &[Row],
+    block: &[u128],
+    wire: &[u128],
+    x: u128,
+    y: u128,
+    values: &mut Vec<[u128; 3]>,
+) -> [u128; 3] {
+    use super::dense::{evaluate, interpolate_pair};
+    let dot = Dot::new(wire);
+    let mut out = [0; 3];
+    let diff = |a: &Row, b: &Row| -> Row { std::array::from_fn(|i| a[i] ^ b[i]) };
+    for (j, eight) in a.chunks(8).enumerate() {
+        let lane = |i: usize| eight.get(i).unwrap_or(&ZERO);
+        let [u, v, s, t]: [Row; 4] = std::array::from_fn(|i| diff(lane(i), lane(i + 4)));
+        let pair = |a: &Row, b: &Row| evaluate(dot.apply(&terms::<false>(a, b)), x);
+        let inf = evaluate(
+            [
+                pair(&u, &v),
+                pair(&s, &t),
+                pair(&diff(&u, &s), &diff(&v, &t)),
+            ],
+            y,
+        );
+        let val = interpolate_pair(values, j, y, inf);
+        values[j] = val;
+        add(&mut out, val, &block[2 * j..]);
+    }
+    values.truncate(a.len().div_ceil(8));
+    out
+}
+
 #[test]
-fn first_two_block_rounds_match_dense() {
+fn first_three_block_rounds_match_dense() {
     let mut seed = 0x49deea5b686fde1eb0398573ec439cbau128;
     let mut next = || {
         seed ^= seed << 13;
@@ -162,7 +203,7 @@ fn first_two_block_rounds_match_dense() {
         .collect();
     let weights: Vec<_> = (0..1024).map(|_| next()).collect();
     let wire: Vec<_> = (0..2048).map(|_| next()).collect();
-    for n in [1, 2, 3, 4, 5, 151, 182, 484, 591] {
+    for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 151, 182, 484, 591] {
         let a = &rows[..n];
         let mut values = Vec::new();
         let mut wide: Vec<_> = a
@@ -183,5 +224,30 @@ fn first_two_block_rounds_match_dense() {
             second(a, &w, &wire, x, &mut values),
             super::dense::cubic(&wide, &w, &wire)
         );
+        let y = next();
+        let w: Vec<_> = w
+            .chunks_exact(2)
+            .map(|v| v[0] ^ mul(y, v[0] ^ v[1]))
+            .collect();
+        super::dense::fold(&mut wide, y);
+        assert_eq!(
+            third(a, &w, &wire, x, y, &mut values),
+            super::dense::cubic(&wide, &w, &wire)
+        );
+        let z = next();
+        super::dense::fold(&mut wide, z);
+        assert_eq!(super::super::keccak::expand(a, x, y, z), wide);
     }
+}
+
+#[test]
+fn packed_dot_matches_scalar_masks() {
+    let wire = (0..1600)
+        .map(|i| (i as u128).wrapping_mul(0xabc4b45094f62be16a5594fa1307def9))
+        .collect::<Vec<_>>();
+    let dot = Dot::new(&wire);
+    let mixed =
+        std::array::from_fn(|i| (i as u64).wrapping_mul(0xc6176debf4179283).rotate_left(13));
+    let terms = [ZERO, [u64::MAX; 25], mixed];
+    assert_eq!(dot.apply(&terms), dot.scalar(&terms));
 }

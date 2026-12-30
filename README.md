@@ -25,7 +25,11 @@ cat runs/paper/report/summary.md            # compare with results/report/summar
 | Pin a specific logical CPU | `bash reproduce.sh full --cpu 40 --out runs/cpu40` | New raw data and reports |
 | Check a previous run | `bash reproduce.sh check --out runs/paper` | Reports match the saved samples |
 
-The default is the first CPU allowed by the OS. Choose an idle CPU, leave its sibling idle if possible, and use a fresh output directory for each run. The commands print their output paths. Fresh keys and random proof openings make exact proof sizes vary. Compare medians on comparable hardware. The offline check is the way to reproduce the published tables exactly.
+All online timings use one thread on one logical CPU. SIMD stays on that CPU. The default is the first CPU allowed by the OS. Choose an idle CPU, leave its sibling idle if possible, and use a fresh output directory for each run. The commands print their output paths. Fresh keys and random proof openings make exact proof sizes vary. Compare medians on comparable hardware. The offline check is the way to reproduce the published tables exactly.
+
+## Implementation
+
+The fast path uses packed Keccak rounds, AVX-512 and vector carry-less multiplication. Public commitment matrices are prepared in Setup. Each party expands the request matrix once per exchange. The archived CSV also reports Setup and KeyGen separately. See [timing boundaries](MEASUREMENTS.md#implementation-and-timing-boundaries) for what each phase includes.
 
 ## Where to look
 

@@ -173,7 +173,12 @@ fn ms(start: Instant) -> f64 {
 
 /// Commit before projection challenges. The reductions share one opening.
 /// Seal the full canonical body before producing the compact transport.
-fn prove_core(public: &[u8], role: Role, secret: &Secret) -> Res<(Vec<u8>, Timings)> {
+fn prove_core(
+    public: &[u8],
+    role: Role,
+    secret: &Secret,
+    matrices: protocol::Matrices<'_>,
+) -> Res<(Vec<u8>, Timings)> {
     role.validate(public)?;
     let mut tm = Timings::default();
     let now = Instant::now();
@@ -203,6 +208,7 @@ fn prove_core(public: &[u8], role: Role, secret: &Secret) -> Res<(Vec<u8>, Timin
         Some(secret),
         &[],
         &mut tm,
+        matrices,
     )?;
     let now = Instant::now();
     let (packing, equations) =
@@ -224,7 +230,12 @@ fn prove_core(public: &[u8], role: Role, secret: &Secret) -> Res<(Vec<u8>, Timin
 
 /// Replay the same transcript without the trace. Compact decoding alone
 /// provides no authentication. finish_compact must validate rows and seal.
-fn verify_core(public: &[u8], role: Role, bytes: &[u8]) -> Res<Timings> {
+fn verify_core(
+    public: &[u8],
+    role: Role,
+    bytes: &[u8],
+    matrices: protocol::Matrices<'_>,
+) -> Res<Timings> {
     role.validate(public)?;
     let mut tm = Timings::default();
     let now = Instant::now();
@@ -249,6 +260,7 @@ fn verify_core(public: &[u8], role: Role, bytes: &[u8]) -> Res<Timings> {
         None,
         &proof.front,
         &mut tm,
+        matrices,
     )?;
     let now = Instant::now();
     let eq =

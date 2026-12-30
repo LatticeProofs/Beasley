@@ -15,7 +15,7 @@ JOINT, SEPARATE = "JointAligned", "Separate"
 PRESETS = {5: "B2-256", 6: "B2-256", 9: "Q64-256", 11: "Q64-256"}
 ROWS = [(m, s) for m in PRESETS for s in ((JOINT,) if m <= 6 else (JOINT, SEPARATE))]
 TIMES = ["request", "blindeval", "finalize", "prove1", "verify1", "lattice",
-         "prove2", "verify2", "semi_blindeval", "eval"]
+         "prove2", "verify2", "semi_blindeval", "eval", "setup", "keygen"]
 SIZES = ["pi1", "pi2", "request", "response", "semi_response", "pk",
          "raw_request", "raw_response", "semi_request", "semi_pi1"]
 FIELDS = (["preset", "m", "schedule", "trial"] + [k + "_ns" for k in TIMES]
@@ -115,7 +115,7 @@ def derived(results):
     q, sep = results[9, JOINT], results[9, SEPARATE]
     values = {}
     for field in ["prove1_ms", "verify1_ms", "lattice_ms", "prove2_ms", "verify2_ms",
-                  "semi_blindeval_ms", "semi_total_kib", "eval_ms"]:
+                  "semi_blindeval_ms", "semi_total_kib", "eval_ms", "setup_ms", "keygen_ms"]:
         values["B2-256.m5." + field] = fmt(b[field])
     values["B2-256.m5.client_hours_per_million"] = fmt(b["client_ms"] * 1_000_000 / 3_600_000, 1)
     values["B2-256.m5.gib_per_million"] = fmt(b["total_kib"] * 1_000_000 / 1024**2, 1)
@@ -161,7 +161,9 @@ def reports(results):
                      "Component medians can sum to a different value.", ""])
     table("derived", "Phase measurements and derived values", ["metric", "value"],
           [list(item) for item in derived(results).items()])
-    sections.extend(["Percentage changes compare JointAligned with Separate at rank 9, "
+    sections.extend(["Setup expands both commitment keys and prepares their transforms. "
+                     "Setup and KeyGen are measured separately from online phases. "
+                     "Percentage changes compare JointAligned with Separate at rank 9, "
                      "relative to Separate. The million-query estimates scale the rank-5 "
                      "client time and total communication linearly. Split estimates subtract "
                      "the commitment and server vector, then add the 16-byte masked input. "

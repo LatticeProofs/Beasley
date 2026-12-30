@@ -24,7 +24,7 @@ mod tree;
 struct Column {
     q: u64,
     coeff: Vec<u64>,
-    indices: Vec<usize>,
+    indices: std::sync::Arc<Vec<usize>>,
     target: u64,
 }
 

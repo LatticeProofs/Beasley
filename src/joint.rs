@@ -76,6 +76,7 @@ fn add(left: Triple, right: Triple) -> Triple {
 
 /// Restore omitted unit tails and reverse the fold order. Axis reversal
 /// keeps the fresh child selector last, after all shared block factors.
+#[cfg(test)]
 fn high_first(input: &[u128], depth: usize) -> Vec<u128> {
     let n = 1usize << depth;
     let mut out = vec![1; n];
@@ -114,14 +115,13 @@ impl Partner {
         mix: u128,
         data: Option<Siblings>,
     ) -> Self {
-        let depth = previous.len() + 1;
         assert!(shared <= previous.len().min(BLOCK_AXES));
         Self {
             previous,
             beta,
             shared,
             weight: mix,
-            data: data.map(|(b, c)| (high_first(&b, depth), high_first(&c, depth))),
+            data,
         }
     }
 
@@ -144,8 +144,29 @@ impl Partner {
         }
     }
 
-    /// Quadratic sibling product contracted over the remaining axes.
-    /// Do not normalize the selector by 1+beta, which can vanish.
+    /// The tree index is in the high address bits. Before these axes
+    /// are folded, each live tree occupies one equal-length prefix. After
+    /// them there is a single (potentially still trimmed) coordinate.
+    /// Return (live entries per low group, number of low groups).
+    fn shape(depth: usize, step: usize, len: usize) -> (usize, usize) {
+        let dense = 1 << (depth - step);
+        let trees = if step < TREE_COUNT.ilog2() as usize {
+            TREE_COUNT >> step
+        } else {
+            1
+        };
+        if len == dense || trees == 1 {
+            (len.min(dense / 2), 1)
+        } else {
+            let count = if step == 0 { T } else { trees };
+            assert_eq!(len % count, 0);
+            (len / count, trees / 2)
+        }
+    }
+
+    /// Consume the most significant address bit while keeping all arrays
+    /// in natural order. Reverse the short challenge vector instead of
+    /// copying two complete bit-reversed columns at each layer.
     fn quadratic(&self, step: usize) -> Triple {
         let Some((b, c)) = &self.data else {
             return [0; 3];
@@ -156,12 +177,55 @@ impl Partner {
         if step == self.previous.len() {
             return simd::tree_cubic(b, c, &[1], 1, 0);
         }
-        let weights = simd::tensor(&self.previous[step + 1..], None);
-        let (bl, br) = b.split_at(b.len() / 2);
-        let (cl, cr) = c.split_at(c.len() / 2);
-        let left = simd::tree_cubic(bl, cl, &weights, 1, 0);
-        let right = simd::tree_cubic(br, cr, &weights, 1, 0);
-        add(left, scale(right, self.beta))
+        let (live, groups) = Self::shape(self.depth(), step, b.len());
+        let cut = live * groups;
+        let (l_b, h_b) = b.split_at(cut);
+        let (l_c, h_c) = c.split_at(cut);
+        let keys = &self.previous[step + 1..];
+        // Split the equality tensor into a short, reusable row of
+        // weights and one multiplier per row. The selector occupies one
+        // bit of the row index. All group bits stay above the row.
+        const ROW_BITS: usize = 10;
+        let local = keys.len() - groups.ilog2() as usize;
+        let (high, low) = keys.split_at(keys.len() - local.min(ROW_BITS - 1));
+        let remaining = |xs: &[u128], beta| {
+            let points = xs.iter().rev().copied().collect::<Vec<_>>();
+            simd::tensor(&points, beta)
+        };
+        let weights = remaining(low, Some(self.beta));
+        let factors = remaining(high, None);
+        let stride = factors.len() / groups;
+        let width = weights.len();
+        let rows = live.div_ceil(width);
+        // Start with the all-one tree, whose total weight is 1+beta.
+        // Replace each live row by its actual contribution. A partial
+        // last row uses only the weight of its live prefix.
+        let full = 1 ^ self.beta;
+        let tail = if live % width == 0 {
+            full
+        } else {
+            weights[..live % width].iter().fold(0, |sum, &w| sum ^ w)
+        };
+        let mut cs = [full, 0, 0];
+        for group in 0..groups {
+            for row in 0..rows {
+                let len = width.min(live - row * width);
+                let start = group * live + row * width;
+                let end = start + len;
+                let hi = start.min(h_b.len())..end.min(h_b.len());
+                let [p, t, r] = simd::half_products(
+                    &l_b[start..end],
+                    &l_c[start..end],
+                    &h_b[hi.clone()],
+                    &h_c[hi],
+                    &weights[..len],
+                );
+                let unit = if len == width { full } else { tail };
+                let factor = factors[group * stride + row];
+                cs = add(cs, scale([p ^ unit, p ^ t ^ r, r], factor));
+            }
+        }
+        cs
     }
 
     /// Send coefficients of a single polynomial. Every transmitted entry
@@ -206,10 +270,12 @@ impl Partner {
 
     pub(super) fn fold(&mut self, step: usize, block: &[u128], r: u128) {
         self.weight = mul(self.weight, self.factor(step, block).at(r));
-        if step < self.depth() {
+        let depth = self.depth();
+        if step < depth {
             if let Some((b, c)) = &mut self.data {
-                simd::fold(b, r);
-                simd::fold(c, r);
+                let (span, groups) = Self::shape(depth, step, b.len());
+                simd::fold_halves(b, span * groups, r);
+                simd::fold_halves(c, span * groups, r);
             }
         }
     }
@@ -277,6 +343,49 @@ mod tests {
                     1
                 };
                 assert_eq!(x, expected);
+            }
+        }
+    }
+
+    /// Differential test against materialized unit tails and full axis
+    /// reversal. Include partially filled trees and truncated SIMD groups.
+    #[test]
+    fn streamed_axes_match_dense_reversal() {
+        let mut next = stream();
+        for depth in [8, 11, 14] {
+            let width = (1 << depth) / TREE_COUNT;
+            for live in [width / 4 + 1, width / 2, width - 3, width] {
+                let n = live * T;
+                let b = (0..n).map(|_| next()).collect::<Vec<_>>();
+                let c = (0..n).map(|_| next()).collect::<Vec<_>>();
+                let mut dense_b = high_first(&b, depth);
+                let mut dense_c = high_first(&c, depth);
+                let prev = (1..depth).map(|_| next()).collect::<Vec<_>>();
+                let beta = next();
+                let mut state = Partner::new(prev.clone(), beta, 0, 1, Some((b, c)));
+                for step in 0..depth {
+                    let expected = if step + 1 == depth {
+                        simd::tree_cubic(&dense_b, &dense_c, &[1], 1, 0)
+                    } else {
+                        let weights = simd::tensor(&prev[step + 1..], None);
+                        let (bl, br) = dense_b.split_at(dense_b.len() / 2);
+                        let (cl, cr) = dense_c.split_at(dense_c.len() / 2);
+                        add(
+                            simd::tree_cubic(bl, cl, &weights, 1, 0),
+                            scale(simd::tree_cubic(br, cr, &weights, 1, 0), beta),
+                        )
+                    };
+                    assert_eq!(
+                        state.quadratic(step),
+                        expected,
+                        "depth={depth}, live={live}, step={step}"
+                    );
+                    let r = next();
+                    state.fold(step, &[], r);
+                    simd::fold(&mut dense_b, r);
+                    simd::fold(&mut dense_c, r);
+                }
+                assert_eq!(state.data.unwrap(), (dense_b, dense_c));
             }
         }
     }

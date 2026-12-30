@@ -45,8 +45,10 @@ pub(super) fn mask(columns: &[Column], bits: &[u8], role: Role) -> Res<u128> {
         let sum = c
             .coeff
             .iter()
-            .zip(&c.indices)
-            .fold(0u128, |s, (&v, &i)| s + v as u128 * bits[i] as u128);
+            .zip(c.indices.iter())
+            .fold(0u128, |s, (&v, &i)| {
+                s + (v & 0u64.wrapping_sub(bits[i] as u64)) as u128
+            });
         if sum % c.q as u128 != c.target as u128 {
             return Err(format!("unsatisfied modular inner product {t}"));
         }
@@ -106,7 +108,7 @@ fn scalar_powers(coeff: &[u64], table: &[u128]) -> Vec<u128> {
 
 pub(super) struct Leaves {
     pub data: Vec<u128>,
-    pub indices: Vec<usize>,
+    pub indices: std::sync::Arc<Vec<usize>>,
     pub carry: Vec<(u128, u128)>,
 }
 
@@ -153,19 +155,30 @@ pub(super) fn trimmed_columns(
     let h = role.depth();
     let max_len = leaves.iter().map(|l| l.data.len()).max().unwrap();
     let stride = (max_len + h).next_multiple_of(8192) / 2;
-    let mut left = vec![1; T * stride];
-    let mut right = vec![1; T * stride];
+    let mut left = Vec::with_capacity(T * stride);
+    let mut right = Vec::with_capacity(T * stride);
     for (t, leaf) in leaves.iter().enumerate() {
-        let mut write = |i: usize, a: u128, b: u128, bit: u8| {
-            let dst = if i % 2 == 0 { &mut left } else { &mut right };
-            dst[t * stride + i / 2] = a ^ (b & 0u128.wrapping_sub(bit as u128));
-        };
-        for (i, (&b, &idx)) in leaf.data.iter().zip(&leaf.indices).enumerate() {
-            write(i, 1, b, bits[idx]);
+        // Materialize adjacent siblings together. The only initialization
+        // needed beyond this pass is for the public unit tail.
+        let bit_mask = |idx: usize| 0u128.wrapping_sub(bits[idx] as u128);
+        for (pair, positions) in leaf.data.chunks_exact(2).zip(leaf.indices.chunks_exact(2)) {
+            left.push(1 ^ (pair[0] & bit_mask(positions[0])));
+            right.push(1 ^ (pair[1] & bit_mask(positions[1])));
+        }
+        let n = leaf.data.len();
+        if n % 2 != 0 {
+            left.push(1 ^ (leaf.data[n - 1] & bit_mask(leaf.indices[n - 1])));
         }
         for (j, &(a, b)) in leaf.carry.iter().enumerate() {
-            write(leaf.data.len() + j, a, b, bits[role.otp() + t * h + j]);
+            let v = a ^ (b & bit_mask(role.otp() + t * h + j));
+            if (n + j) % 2 == 0 {
+                left.push(v);
+            } else {
+                right.push(v);
+            }
         }
+        left.resize((t + 1) * stride, 1);
+        right.resize((t + 1) * stride, 1);
     }
     (left, right)
 }
@@ -215,7 +228,7 @@ mod tests {
                     q,
                     target: q - 3,
                     coeff: vec![q - 1, q - 2, 7],
-                    indices: vec![1, 2, 3],
+                    indices: std::sync::Arc::new(vec![1, 2, 3]),
                 }
             })
             .collect();

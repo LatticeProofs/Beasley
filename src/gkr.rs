@@ -349,6 +349,7 @@ impl Session<'_, '_> {
                 match step {
                     0 => first::first(a, &ws, w, &mut values),
                     1 => first::second(a, &ws, w, points[0], &mut values),
+                    2 => first::third(a, &ws, w, points[0], points[1], &mut values),
                     _ => dense::cached(&rows, &ws, w, points[step - 1], &mut values),
                 }
             } else if let Some(z) = &data {
@@ -379,8 +380,8 @@ impl Session<'_, '_> {
             if let Some((_, w, a)) = packed {
                 if step < BLOCK_AXES {
                     match step {
-                        0 => {}
-                        1 => rows = keccak::expand(a, points[0], r),
+                        0 | 1 => {}
+                        2 => rows = keccak::expand(a, points[0], points[1], r),
                         _ => dense::fold(&mut rows, r),
                     }
                     if step + 1 == BLOCK_AXES {
@@ -696,28 +697,25 @@ impl Session<'_, '_> {
             .zip(factors[..T].chunks(params::DEG))
         {
             let (first, rest) = group.split_first_mut().unwrap();
-            if rest.iter().any(|l| l.indices != first.indices) {
+            if rest.iter().any(|l| {
+                !std::sync::Arc::ptr_eq(&l.indices, &first.indices) && l.indices != first.indices
+            }) {
                 return Err("projection coordinate indexing mismatch".into());
             }
             if !params::RNS {
                 simd::project_leaves(&mut first.data, &rest[0].data, &base, high[0], beta);
-                for (&idx, &value) in first.indices.iter().zip(&first.data) {
-                    coefs[idx] ^= value;
-                }
             } else {
-                let mut buffer = vec![0; first.data.len()];
-                simd::add_scaled(&mut buffer, &first.data, weights[0]);
-                for (leaf, &scalar) in rest.iter().zip(&weights[1..]) {
-                    simd::add_scaled(&mut buffer, &leaf.data, scalar);
-                }
-                for (i, (&idx, &value)) in first.indices.iter().zip(&buffer).enumerate() {
-                    let w = if i % 2 == 0 {
-                        base[i / 2]
-                    } else {
-                        mul(beta, base[i / 2])
-                    };
-                    coefs[idx] ^= mul(w, value);
-                }
+                simd::project_three(
+                    &mut first.data,
+                    &rest[0].data,
+                    &rest[1].data,
+                    &base,
+                    [weights[0], weights[1], weights[2]],
+                    beta,
+                );
+            }
+            for (&idx, &value) in first.indices.iter().zip(&first.data) {
+                coefs[idx] ^= value;
             }
         }
         Ok(Boundary {
@@ -748,6 +746,7 @@ pub(super) fn run(
     secret: Option<&Secret>,
     incoming: &[u128],
     tm: &mut Timings,
+    matrices: protocol::Matrices<'_>,
 ) -> Res<(CommitmentStatement<E>, Vec<u128>)> {
     let mut s = Session {
         f,
@@ -761,7 +760,7 @@ pub(super) fn run(
     let now = Instant::now();
     let alpha = s.challenge()?;
     let gamma = s.challenge()?;
-    let columns = role.project(public, alpha, gamma)?;
+    let columns = role.project(public, alpha, gamma, matrices)?;
     tm.project_ms = ms(now);
     let now = Instant::now();
     // One masked carry element binds all projections before either GKR.

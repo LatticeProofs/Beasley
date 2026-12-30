@@ -23,6 +23,10 @@ CONTROL = (5, SEPARATE)
 CONFIGS = ROWS + [CONTROL]
 WARMUPS = 3
 FLAGS = "-C target-cpu=native"
+# Keep temporary proof buffers available between rounds on glibc.
+# These apply only to the child measurement processes.
+ALLOCATOR = {"MALLOC_MMAP_THRESHOLD_": str(32 << 20),
+             "MALLOC_TRIM_THRESHOLD_": str(256 << 20)}
 
 
 def sha256(file):
@@ -71,6 +75,8 @@ def environment(cpu):
         "cpu_features": sorted(flags & relevant),
         "rustflags": FLAGS,
         "rayon_threads": 1,
+        "allocator_env": ALLOCATOR,
+        "libc": " ".join(platform.libc_ver()),
         "source_sha256": source_hash(),
     }
     for tool in ("rustc", "cargo"):
@@ -160,6 +166,7 @@ def run(mode, out, cpu):
                                 "--features", features(key)], cwd=ROOT, env=env, check=True)
         meta["binary_sha256"] = {features(key): sha256(path) for key, path in binaries.items()}
         # Pin only the protocol runs. No build or network access in the measured loop.
+        env.update(ALLOCATOR)
         os.sched_setaffinity(0, {cpu})
         try:
             if os.sched_getaffinity(0) != {cpu}:

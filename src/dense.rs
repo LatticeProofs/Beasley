@@ -1,4 +1,4 @@
-//! Block-first Keccak sumcheck after the first two Boolean folds.
+//! Block-first Keccak sumcheck after the first three Boolean folds.
 //! A row holds 25 lanes in x + 5*y order, each with 64 field elements.
 //! Only the first 1600 wire weights contribute. The public block vector
 //! remains separate and the caller folds it after the challenge.
@@ -195,25 +195,27 @@ mod x86 {
     pub(super) unsafe fn infinity(a: &[u128], b: &[u128], wire: &[u128]) -> u128 {
         let z = _mm512_setzero_si512();
         let mut acc = Product(z, z, z);
-        for i in 0..25 {
-            let j = if i % 5 == 4 { i - 4 } else { i + 1 };
-            let k = if j % 5 == 4 { j - 4 } else { j + 1 };
-            for l in (0..64).step_by(4) {
-                // SAFETY: all indices are in complete 1600-entry rows.
-                let (d1, d2, w) = unsafe {
-                    let delta = |offset| {
+        // Each of the five chi differences feeds two adjacent products.
+        // Reuse it before loading the next four positions from each lane.
+        for row in (0..WIDTH).step_by(5 * 64) {
+            for z in (0..64).step_by(4) {
+                // SAFETY: the three slices contain complete state rows.
+                // Every offset names the start of four elements in one lane.
+                unsafe {
+                    let delta = |lane: usize| {
+                        let pos = row + 64 * lane + z;
                         xor(
-                            _mm512_loadu_si512(a.as_ptr().add(offset).cast()),
-                            _mm512_loadu_si512(b.as_ptr().add(offset).cast()),
+                            _mm512_loadu_si512(a.as_ptr().add(pos).cast()),
+                            _mm512_loadu_si512(b.as_ptr().add(pos).cast()),
                         )
                     };
-                    (
-                        delta(j * 64 + l),
-                        delta(k * 64 + l),
-                        _mm512_loadu_si512(wire.as_ptr().add(i * 64 + l).cast()),
-                    )
-                };
-                acc = sum(acc, product(w, reduce(product(d1, d2))));
+                    let d = [delta(0), delta(1), delta(2), delta(3), delta(4)];
+                    for lane in 0..5 {
+                        let w = _mm512_loadu_si512(wire.as_ptr().add(row + 64 * lane + z).cast());
+                        let p = reduce(product(d[(lane + 1) % 5], d[(lane + 2) % 5]));
+                        acc = sum(acc, product(w, p));
+                    }
+                }
             }
         }
         total(acc)

@@ -11,7 +11,7 @@ pub(super) struct Column {
     pub q: u64,
     pub coeff: Vec<u64>,
     pub target: u64,
-    pub indices: Vec<usize>,
+    pub indices: std::sync::Arc<Vec<usize>>,
 }
 
 type Ext = [u64; DEG];
@@ -42,6 +42,23 @@ impl Field {
     #[inline]
     fn product(self, x: Ext, y: Ext) -> Ext {
         // xi^DEG = base: 7 for B2, and 5 or 2 on the two RNS limbs.
+        if RNS {
+            // With three coefficients and base at most five, each
+            // accumulator is bounded by 11*(q-1)^2 < 2^118. Reduce
+            // only once per output coordinate.
+            let mut wide = [0u128; DEG];
+            for (i, &a) in x.iter().enumerate() {
+                for (j, &b) in y.iter().enumerate() {
+                    let term = (a as u128) * (b as u128);
+                    wide[(i + j) % DEG] += if i + j >= DEG {
+                        term * self.base as u128
+                    } else {
+                        term
+                    };
+                }
+            }
+            return wide.map(|v| super::ring::reduce57(self.q, v));
+        }
         let mut r = ZERO;
         for i in 0..DEG {
             for j in 0..DEG {
@@ -134,7 +151,7 @@ impl Projection {
     fn commitment(
         &mut self,
         role: Role,
-        pp: &[u8],
+        matrix: &[u64],
         bytes: &[u8],
         r: usize,
         start: usize,
@@ -143,7 +160,7 @@ impl Projection {
         let (_, k, c) = role.dimensions();
         let planes = if role == Role::Client { 4 * M } else { 2 * M };
         self.rhs(r, &decode(bytes, f.q)?);
-        self.linear(r, &role.matrix(pp), k, start + planes * N);
+        self.linear(r, matrix, k, start + planes * N);
         // Pack_K: x is a zero-extended, final binary polynomial.
         for j in 0..planes + usize::from(role == Role::Client) {
             let factor = f.times(self.g[r + NC + j / c], 1 << (j % c));
@@ -198,12 +215,13 @@ impl Projection {
         assert_eq!(off, SERVER_BITS);
     }
     fn finish(self, out: &mut Vec<Column>) {
-        let positions: Vec<_> = self
-            .weights
-            .iter()
-            .enumerate()
-            .filter_map(|(j, w)| (*w != ZERO).then_some(j))
-            .collect();
+        let positions = std::sync::Arc::new(
+            self.weights
+                .iter()
+                .enumerate()
+                .filter_map(|(j, w)| (*w != ZERO).then_some(j))
+                .collect::<Vec<_>>(),
+        );
         for k in 0..DEG {
             out.push(Column {
                 q: self.f.q,
@@ -221,12 +239,16 @@ impl Role {
         public: &[u8],
         alpha: [u64; T],
         gamma: [u64; T],
+        matrices: super::protocol::Matrices<'_>,
     ) -> Res<Vec<Column>> {
         self.validate(public)?;
         let (pp, rest) = public.split_at(32);
         let (pk, rest) = rest.split_at(usize::from(self == Role::Server) * C2);
         let (req, response) = rest.split_at(REQ);
         let (c1, cx) = req.split_at(C1);
+        if pp != matrices.pp.seed(self) || c1 != matrices.vr.c1 {
+            return Err("inconsistent public matrix seed".into());
+        }
         let mut out = Vec::with_capacity(T);
         let client = self == Role::Client;
         let rows = if client { M } else { 2 * M + 1 };
@@ -240,24 +262,29 @@ impl Role {
                 self.otp(),
                 rows + if i == 0 { commitment_rows } else { 0 },
             );
-            let vr = expand(b"Vr", c1, i, 2 * M * M * N);
             let c = decode(&cx[i * M * POLY..(i + 1) * M * POLY], q)?;
             let start = if client { 128 + BLOCKS * 1600 } else { 0 };
             if client {
                 p.rhs(0, &c);
-                p.linear(0, &transpose(&vr, 2 * M, M), 2 * M, start);
+                p.linear(0, &matrices.vr.transposed(i), 2 * M, start);
                 p.hash(i);
             } else {
                 p.rhs(
                     0,
                     &decode(&response[i * rows * POLY..(i + 1) * rows * POLY], q)?,
                 );
-                p.linear(0, &vr, M, 0);
+                p.linear(0, &matrices.vr.rows[i], M, 0);
                 p.linear(2 * M, &c, M, 0);
                 p.noise();
             }
             if i == 0 {
-                p.commitment(self, pp, if client { c1 } else { &pk[..C2] }, rows, start)?;
+                p.commitment(
+                    self,
+                    &matrices.pp.key(self).coeff,
+                    if client { c1 } else { &pk[..C2] },
+                    rows,
+                    start,
+                )?;
             }
             p.finish(&mut out);
         }
