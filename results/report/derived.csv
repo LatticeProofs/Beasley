@@ -1,0 +1,16 @@
+metric,value
+B2-256.m5.prove1_ms,91.96
+B2-256.m5.verify1_ms,38.24
+B2-256.m5.lattice_ms,3.01
+B2-256.m5.prove2_ms,34.59
+B2-256.m5.verify2_ms,22.08
+B2-256.m5.semi_blindeval_ms,41.31
+B2-256.m5.semi_total_kib,144.84
+B2-256.m5.eval_ms,1.59
+B2-256.m5.client_hours_per_million,33.7
+B2-256.m5.gib_per_million,171.2
+Q64-256.m9.total_kib_change_pct,-2.1
+Q64-256.m9.request_ms_change_pct,39.6
+Q64-256.m9.pi1_kib_change_pct,-8.7
+Q64-256.m9.estimated_online_kib_excluding_slot_id,178.86
+Q64-256.m11.estimated_online_kib_excluding_slot_id,198.38
