@@ -2,7 +2,11 @@
 
 ## Configurations
 
-The runner compiles each profile with the pinned dependency, Cargo's release profile, a locked dependency graph and `-C target-cpu=native`. It builds all executables before measuring, then runs the configurations sequentially on one logical CPU with one thread. The reference host is a Sphere worker with an AMD EPYC 9634. [environment.json](results/environment.json) records the actual flags, CPU, toolchain, measured source revision and checksums.
+The runner builds all seven configurations before collecting data. It uses a locked dependency graph and Cargo's release profile with Rust 1.95.0 on both hosts. The same implementation runs each configuration sequentially on one thread.
+
+- [Sphere](results/environment.json) uses logical CPU 40 on an AMD EPYC 9634 under Linux with `-C target-cpu=native`. The exact invocation is `bash reproduce.sh full --cpu 40 --out runs/paper` on that host.
+- [Apple M4](results/macos/environment.json) uses the native arm64 toolchain on macOS with `-C target-cpu=native -C target-feature=+aes,+sha2,+neon`. macOS schedules the thread without a fixed CPU assignment. Run `bash reproduce.sh full --out runs/paper`.
+- Both manifests record the measured Git revision, source digest, CPU features, compiler flags and executable checksums. The source digest covers the build and protocol inputs, so it can be checked from a ZIP without a Git checkout.
 
 | Preset | Rank | SHAKE256 blocks | Client schedules | Active product trees |
 |---|---:|---:|---|---:|
@@ -17,8 +21,18 @@ Each configuration uses the matching Table 2 client and server Polygero profiles
 
 - The client and server use the same public setup. Setup expands the two 32-byte seeds into commitment keys and precomputes their NTTs. The program records this work and key generation separately in `setup_ns` and `keygen_ns`. Neither enters the online totals.
 - Each party independently expands the request matrix from the transmitted commitment. Request keeps its public matrix in the client state until Finalize. The server expands its own copy inside the client verification timer and uses it for the ring product and the server proof. No party reuses a secret, challenge, mask or proof across trials.
-- The x86-64 fast paths use AVX-512 for packed Keccak data and VPCLMULQDQ for binary field products. The aligned tree folds contiguous halves in transcript order. Tests compare these kernels against scalar or dense calculations. NTT tests compare all three primes against direct negacyclic convolution.
+- The x86-64 fast paths use AVX-512 for packed Keccak data and VPCLMULQDQ for binary field products. The arm64 paths use NEON for packing and Keccak, and PMULL for binary field products. The aligned tree folds contiguous halves in transcript order. Tests compare these kernels against scalar or dense calculations. NTT tests compare all three primes against direct negacyclic convolution.
 - On glibc the launcher sets `MALLOC_MMAP_THRESHOLD_=33554432` and `MALLOC_TRIM_THRESHOLD_=268435456` in the protocol processes. This allows the allocator to reuse large temporary buffers. The settings are included in the run manifest. CPU affinity applies to the protocol after compilation. No exclusive reservation of the physical core is assumed.
+
+## Verifier cross-check
+
+The verifier evaluates the batching and constraint polynomials at the 50 queried positions. It reuses public interpolation denominators for identical source points. Queries, commitments, random masks, transcripts and all authentication checks are recomputed for each proof. For a differential check of every selected value against the full interpolation path, run the following after `bash reproduce.sh smoke`:
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo run --release --locked --features m5,aligned,check-interpolation -- test
+```
+
+The check feature is excluded from timed builds.
 
 ## One trial
 
@@ -27,7 +41,7 @@ Each configuration uses the matching Table 2 client and server Polygero profiles
 3. Time direct Eval on the same key and input. Generate an independent request for that input, time the semi-honest BlindEval with the second proof omitted and finalize it separately. Count the actual second request and response for this measurement.
 4. Require both client outputs to equal direct Eval. Replay the first request and require rejection. This replay, key generation, setup, consistency checks and additional client work for the semi-honest exchange are outside the three main phase timings. The program aborts on a failed check.
 
-Each process performs three warm-ups followed by ten recorded trials. The trial loop excludes network latency, TLS and persistent storage. Component timers are nested in their phase timers. The server lattice timer includes sampling, ring products and response encoding. The prototype serializes messages in memory. The timing is elapsed time on a pinned core.
+Each process performs three warm-ups followed by ten recorded trials. The trial loop excludes network latency, TLS and persistent storage. Component timers are nested in their phase timers. The server lattice timer includes sampling, ring products and response encoding. The prototype serializes messages in memory. Each phase measures elapsed time from invocation to return.
 
 ## From CSV to tables
 
@@ -46,6 +60,8 @@ To regenerate just the tables from the 60 paper rows, with Python alone, run
 python3 scripts/paper_results.py results/samples.csv --out runs/recomputed
 python3 scripts/paper_results.py results/samples.csv --check results/report
 ```
+
+Use `results/macos/samples.csv` and `results/macos/report` for the corresponding Apple M4 reports. Each platform uses its own fresh random trials, including for communication sizes.
 
 ## Implementation sources
 

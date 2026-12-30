@@ -1,0 +1,45 @@
+{
+  "affinity": "OS scheduled",
+  "allocator_env": {},
+  "architecture": "arm64",
+  "binary_sha256": {
+    "m11": "0501e815393eef0e4fd065a76810ca0ab2d3be8aadef9ab997b280a141f3ce66",
+    "m11,aligned": "5ba5b88c3dc5dafb7a72f2eec0761a61946f4e4d9fd26190eaf6f47baf628d27",
+    "m5": "c4bff597acc97a4ba0a8c3672b435685ca20449a451f229210f1d5e41068bd44",
+    "m5,aligned": "b47b1cd7345b11046466cb99b04daa2ec41dee5b5641b4ad9a6afcd8fe384d0f",
+    "m6,aligned": "8acd198cd3859f48f16ff079e64cc20bed6b825fa1df75cfb7b5bd439f3754ea",
+    "m9": "51a7b5a53725cd4b265c2deda7a4b3b3657ba8bf3864b1ea52b204466bf5ecab",
+    "m9,aligned": "7f40437a21381a692ea7540079027e1b0324ab702c351d6cbe89a85a37df29d7"
+  },
+  "cargo": "1.95.0",
+  "cpu": null,
+  "cpu_features": [
+    "aes",
+    "neon",
+    "sha2",
+    "sha3"
+  ],
+  "files_sha256": {
+    "extra.csv": "e9d89710e568e07713cd192e2e23936d3c2aeeefc591351ed895846cdf3830e5",
+    "report/derived.csv": "699ff03ef9310d93bc3c9f35018479dd70ae9a0ff2c00c4a689add6914d0ecc3",
+    "report/summary.md": "5d80e93660b579563c5a73db51ed9211e4a1b873f9b5c5dd305659e297feb758",
+    "report/table1.csv": "fba415797991682333d1c587d69548ccf32a74277c1f0967cfb6d4cd8f1a0588",
+    "report/table3_payloads.csv": "5e35a40e3a6a91db49acfedea925a258fd43ca206dfe5a1ebe0db04a720f74aa",
+    "report/table5.csv": "934f45f2f29afb3c3742d073113f84c755292cd08f0d14f6d70baf81ceebc848",
+    "samples.csv": "f73c2d28866450235cf307a886bdfed82a0f43fe48f981d50cd2f1e797bbcf38"
+  },
+  "git_commit": "6123779a07e898740c24275c1fc3fb5ae019c79a",
+  "kernel": "25.6.0",
+  "libc": " ",
+  "longfellow_commit": "fde2947ad7d3b9a7ea603711da63739faf26ae21",
+  "mode": "full",
+  "os": "macOS",
+  "os_version": "26.7.3",
+  "processor": "Apple M4",
+  "rayon_threads": 1,
+  "rustc": "1.95.0",
+  "rustflags": "-C target-cpu=native -C target-feature=+aes,+sha2,+neon",
+  "source_sha256": "9a5c032d08c85bbf7eafd6a0a329a425abf6471ce7472ad8923f8aa38926662c",
+  "trials": 10,
+  "warmups": 3
+}
