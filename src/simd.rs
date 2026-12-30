@@ -1,4 +1,4 @@
-//! Four independent GF(2^128) lanes. The public entry points retain the
+//! GF(2^128) on AVX-512 and ARM64 NEON. The public entry points retain the
 //! scalar path for small or irregular inputs and unsupported machines.
 #[cfg(test)]
 use super::super::layout::TREE_COUNT;
@@ -7,6 +7,10 @@ use super::super::{
     params::{M, RNS, T},
 };
 use crate::mul;
+#[cfg(target_arch = "aarch64")]
+use arm64::{self as native, available};
+#[cfg(target_arch = "x86_64")]
+use x86 as native;
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -17,10 +21,10 @@ fn available() -> bool {
 }
 
 pub(super) fn fold(v: &mut Vec<u128>, x: u128) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if v.len() >= 8 && v.len() % 8 == 0 && available() {
         // SAFETY: all required features were checked, with complete groups of 8.
-        unsafe { x86::fold(v, x) };
+        unsafe { native::fold(v, x) };
         v.truncate(v.len() / 2);
         return;
     }
@@ -42,16 +46,16 @@ pub(super) fn fold_halves(v: &mut Vec<u128>, cut: usize, r: u128) {
     let (a, tail) = lo.split_at_mut(hi.len());
     for (left, right) in [(a, hi as &[u128]), (tail, &[])] {
         let mut done = 0;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if left.len() >= 4 && available() {
             done = left.len() & !3;
             // SAFETY: disjoint halves, with either a matching high slice
             // or a constant one, CPU features checked and full vectors only.
             unsafe {
                 if right.is_empty() {
-                    x86::fold_halves::<true>(&mut left[..done], &[], r)
+                    native::fold_halves::<true>(&mut left[..done], &[], r)
                 } else {
-                    x86::fold_halves::<false>(&mut left[..done], &right[..done], r)
+                    native::fold_halves::<false>(&mut left[..done], &right[..done], r)
                 }
             }
         }
@@ -78,7 +82,7 @@ pub(super) fn half_products(
     let mut result = [0; 3];
     for (lo, end) in [(0, n), (n, b.len())] {
         let mut start = lo;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if end - lo >= 4 && available() {
             start += (end - lo) & !3;
             let (lb, lc, w) = (&b[lo..start], &c[lo..start], &weights[lo..start]);
@@ -86,9 +90,9 @@ pub(super) fn half_products(
             // multiples of four. The high suffix uses no data loads.
             let sums = unsafe {
                 if end == n {
-                    x86::half_products::<false>(lb, lc, &hi_b[..start], &hi_c[..start], w)
+                    native::half_products::<false>(lb, lc, &hi_b[..start], &hi_c[..start], w)
                 } else {
-                    x86::half_products::<true>(lb, lc, &[], &[], w)
+                    native::half_products::<true>(lb, lc, &[], &[], w)
                 }
             };
             for j in 0..3 {
@@ -111,10 +115,10 @@ pub(super) fn half_products(
 pub(super) fn wire_quadratic(f: &[u128], d: &[u128], g: &[u128]) -> [u128; 3] {
     assert_eq!(f.len(), d.len());
     assert_eq!(f.len(), g.len());
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if f.len() >= 8 && f.len() % 8 == 0 && available() {
         // SAFETY: all three slices have complete groups; features checked.
-        return unsafe { x86::wire_quadratic(f, d, g) };
+        return unsafe { native::wire_quadratic(f, d, g) };
     }
     wire_scalar(f, d, g)
 }
@@ -153,10 +157,10 @@ fn cubic_scalar(a: &[u128], b: &[u128], c: &[u128], w: &[u128], chi: bool) -> [u
 }
 
 pub(super) fn outer(block: &[u128], wire: &[u128]) -> Vec<u128> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if wire.len() >= 4 && wire.len() % 4 == 0 && available() {
         // SAFETY: wire has a whole number of groups and features are available.
-        return unsafe { x86::outer(block, wire) };
+        return unsafe { native::outer(block, wire) };
     }
     outer_scalar(block, wire)
 }
@@ -621,6 +625,7 @@ mod x86 {
         // 2^(-q) in the GF128 polynomial basis, independently tested below.
         let minus_q = splat(neg_power);
         let half = _mm512_set1_epi64((q / 2) as i64);
+        let modulus = _mm512_set1_epi64(q as i64);
         let ones = splat(1);
         let starts: Vec<_> = c.chunks_exact(stride).map(|row| row[0]).collect();
         // SAFETY: number of rows is divisible by 16, table already checked.
@@ -638,13 +643,18 @@ mod x86 {
         out.reserve(c.len());
         for block in (0..starts.len()).step_by(16) {
             let mut lane = [ones; 4];
+            let mut exponents = [_mm512_setzero_si512(); 4];
             for g in 0..4 {
                 // SAFETY: all 16 starting values belong to this full block.
                 unsafe {
-                    lane[g] = xor(
-                        ones,
-                        _mm512_loadu_si512(start.as_ptr().add(block + 4 * g).cast()),
-                    );
+                    let pos = block + 4 * g;
+                    lane[g] = xor(ones, _mm512_loadu_si512(start.as_ptr().add(pos).cast()));
+                    // Each exponent controls both 64-bit halves of one
+                    // field element. Keep it in registers for the row.
+                    let raw =
+                        _mm512_castsi256_si512(_mm256_loadu_si256(starts.as_ptr().add(pos).cast()));
+                    exponents[g] =
+                        _mm512_permutexvar_epi64(_mm512_set_epi64(3, 3, 2, 2, 1, 1, 0, 0), raw);
                 }
             }
             for bit in 0..bits {
@@ -658,24 +668,23 @@ mod x86 {
                             out.as_mut_ptr().add(offset + i + j * stride).write(vals[j]);
                         }
                     }
-                    let z = _mm512_set_epi64(
-                        0,
-                        c[i + 3 * stride] as i64,
-                        0,
-                        c[i + 2 * stride] as i64,
-                        0,
-                        c[i + stride] as i64,
-                        0,
-                        c[i] as i64,
-                    );
+                    if bit + 1 == bits {
+                        continue;
+                    }
+                    // The caller checked the entire doubling run. Advance
+                    // the public exponents locally instead of reloading
+                    // four strided words for every bit.
+                    let z = exponents[g];
                     let carry = _mm512_cmpgt_epu64_mask(z, half);
+                    let twice = _mm512_add_epi64(z, z);
+                    exponents[g] = _mm512_mask_sub_epi64(twice, carry, twice, modulus);
                     let a = lane[g];
                     // In characteristic two the square has no cross term.
                     let lo = _mm512_clmulepi64_epi128::<0x00>(a, a);
                     let hi = _mm512_clmulepi64_epi128::<0x11>(a, a);
                     let square = reduce(Product(lo, xor(lo, hi), hi));
                     let corr = reduce(product(square, minus_q));
-                    lane[g] = _mm512_mask_mov_epi64(square, carry | (carry << 1), corr);
+                    lane[g] = _mm512_mask_mov_epi64(square, carry, corr);
                 }
             }
         }
@@ -693,9 +702,419 @@ mod x86 {
     }
 }
 
+// The NEON representation is one field element per vector. The three
+// Karatsuba products stay in registers across a dot product. Only the
+// final sum needs reduction by x^128 + x^7 + x^2 + x + 1.
+#[cfg(target_arch = "aarch64")]
+pub(super) mod arm64 {
+    use std::arch::aarch64::*;
+    type V = uint64x2_t;
+
+    #[inline]
+    pub(in super::super) fn available() -> bool {
+        cfg!(target_endian = "little")
+            && std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("aes")
+    }
+
+    #[inline(always)]
+    fn lanes(x: u128) -> V {
+        // SAFETY: both representations have 128 initialized bits.
+        unsafe { std::mem::transmute(x) }
+    }
+
+    #[inline(always)]
+    fn word(x: V) -> u128 {
+        // SAFETY: inverse of the conversion above.
+        unsafe { std::mem::transmute(x) }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(in super::super) struct Product(V, V, V);
+    impl Default for Product {
+        #[inline]
+        fn default() -> Self {
+            Self(lanes(0), lanes(0), lanes(0))
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn low(a: V, b: V) -> V {
+        lanes(vmull_p64(vgetq_lane_u64::<0>(a), vgetq_lane_u64::<0>(b)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn high(a: V, b: V) -> V {
+        lanes(vmull_high_p64(
+            vreinterpretq_p64_u64(a),
+            vreinterpretq_p64_u64(b),
+        ))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    pub(in super::super) fn product(a: u128, b: u128) -> Product {
+        let (a, b) = (lanes(a), lanes(b));
+        let ax = veorq_u64(a, vextq_u64::<1>(a, a));
+        let bx = veorq_u64(b, vextq_u64::<1>(b, b));
+        Product(low(a, b), low(ax, bx), high(a, b))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    pub(in super::super) fn sum(a: Product, b: Product) -> Product {
+        Product(
+            veorq_u64(a.0, b.0),
+            veorq_u64(a.1, b.1),
+            veorq_u64(a.2, b.2),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn fold_high(lo: V, hi: V) -> V {
+        // hi * x^64: the low half moves to the upper lane and the
+        // high half is reduced by the low part of the field polynomial.
+        let top = high(hi, vdupq_n_u64(0x87));
+        veorq_u64(veorq_u64(lo, vextq_u64::<1>(lanes(0), hi)), top)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    pub(in super::super) fn reduce(Product(lo, cross, hi): Product) -> u128 {
+        let middle = veorq_u64(cross, veorq_u64(lo, hi));
+        word(fold_high(lo, fold_high(middle, hi)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    pub(in super::super) fn mul(a: u128, b: u128) -> u128 {
+        reduce(product(a, b))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn square(a: u128) -> u128 {
+        let x = lanes(a);
+        word(fold_high(low(x, x), fold_high(lanes(0), high(x, x))))
+    }
+
+    #[test]
+    fn pmull_matches_binary_field() {
+        if !available() {
+            return;
+        }
+        let mut s = 0x012de7fc4598b69cf2b1adf38357b257u128;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 43;
+            s
+        };
+        let mut expected = 0;
+        let mut accumulated = Product::default();
+        for i in 0..1024 {
+            let x = match i {
+                0 => 0,
+                1 => 1,
+                2 => u128::MAX,
+                3 => 1 << 127,
+                _ => next(),
+            };
+            let y = next();
+            // SAFETY: CPU features checked above.
+            unsafe {
+                assert_eq!(mul(x, y), crate::mul(x, y));
+                assert_eq!(square(x), crate::mul(x, x));
+                expected ^= crate::mul(x, y);
+                accumulated = sum(accumulated, product(x, y));
+                assert_eq!(reduce(accumulated), expected);
+            }
+        }
+    }
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn fold(v: &mut [u128], x: u128) {
+        for i in 0..v.len() / 2 {
+            let a = v[2 * i];
+            v[i] = a ^ mul(a ^ v[2 * i + 1], x);
+        }
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn fold_halves<const UNIT: bool>(lo: &mut [u128], hi: &[u128], x: u128) {
+        for (i, a) in lo.iter_mut().enumerate() {
+            let b = if UNIT { 1 } else { hi[i] };
+            *a ^= mul(*a ^ b, x);
+        }
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn wire_quadratic(f: &[u128], d: &[u128], g: &[u128]) -> [u128; 3] {
+        let mut linear = 0;
+        let mut p = Product::default();
+        let mut r = Product::default();
+        for ((a, b), c) in f
+            .chunks_exact(2)
+            .zip(d.chunks_exact(2))
+            .zip(g.chunks_exact(2))
+        {
+            linear ^= a[0];
+            p = sum(p, product(b[0], c[0]));
+            r = sum(r, product(b[0] ^ b[1], c[0] ^ c[1]));
+        }
+        [reduce(p) ^ linear, 0, reduce(r)]
+    }
+
+    // The two schedules differ only in how the siblings are loaded.
+    // In both cases, defer the outer products' reductions across the row.
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn weighted<const INTERLEAVED: bool, const UNIT: bool>(
+        b: &[u128],
+        c: &[u128],
+        hi_b: &[u128],
+        hi_c: &[u128],
+        w: &[u128],
+    ) -> [u128; 3] {
+        let mut acc = [Product::default(); 3];
+        let mut units = 0;
+        for (i, &weight) in w.iter().enumerate() {
+            let j = if INTERLEAVED { 2 * i } else { i };
+            let (x, y) = (b[j], c[j]);
+            acc[0] = sum(acc[0], product(weight, mul(x, y)));
+            if UNIT {
+                units ^= weight;
+                acc[2] = sum(acc[2], product(weight, x ^ y));
+            } else {
+                let (p, q) = if INTERLEAVED {
+                    (b[j + 1], c[j + 1])
+                } else {
+                    (hi_b[i], hi_c[i])
+                };
+                acc[1] = sum(acc[1], product(weight, mul(p, q)));
+                acc[2] = sum(acc[2], product(weight, mul(x ^ p, y ^ q)));
+            }
+        }
+        let p = reduce(acc[0]);
+        let r = reduce(acc[2]);
+        if UNIT {
+            // (x+1)(y+1) = xy + 1 + x + y.
+            [p, units, p ^ units ^ r]
+        } else {
+            [p, reduce(acc[1]), r]
+        }
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn weighted_pairs(b: &[u128], c: &[u128], w: &[u128]) -> [u128; 3] {
+        weighted::<true, false>(b, c, &[], &[], w)
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn half_products<const UNIT: bool>(
+        b: &[u128],
+        c: &[u128],
+        hi_b: &[u128],
+        hi_c: &[u128],
+        w: &[u128],
+    ) -> [u128; 3] {
+        weighted::<false, UNIT>(b, c, hi_b, hi_c, w)
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn outer(block: &[u128], wire: &[u128]) -> Vec<u128> {
+        let mut out = Vec::with_capacity(block.len().checked_mul(wire.len()).unwrap());
+        for &x in block {
+            for &y in wire {
+                out.push(mul(x, y));
+            }
+        }
+        out
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn pair_products(b: &[u128], c: &[u128]) -> (Vec<u128>, Vec<u128>) {
+        let mut left = Vec::with_capacity(b.len() / 2);
+        let mut right = Vec::with_capacity(b.len() / 2);
+        for (x, y) in b.chunks_exact(2).zip(c.chunks_exact(2)) {
+            left.push(mul(x[0], y[0]));
+            right.push(mul(x[1], y[1]));
+        }
+        (left, right)
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn expand_tensor(v: &mut Vec<u128>, x: u128) {
+        let n = v.len();
+        v.reserve(n);
+        let p = v.as_mut_ptr();
+        for i in 0..n {
+            // SAFETY: there are n initialized entries and n reserved entries.
+            unsafe {
+                let a = *p.add(i);
+                let b = mul(a, x);
+                *p.add(i) = a ^ b;
+                p.add(i + n).write(b);
+            }
+        }
+        // SAFETY: the entire upper half was initialized above.
+        unsafe { v.set_len(2 * n) }
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn project_leaves(
+        a: &mut [u128],
+        b: &[u128],
+        base: &[u128],
+        high: u128,
+        beta: u128,
+    ) {
+        for ((x, y), &w) in a.chunks_exact_mut(2).zip(b.chunks_exact(2)).zip(base) {
+            let odd = mul(w, beta);
+            x[0] = mul(w, x[0] ^ mul(x[0] ^ y[0], high));
+            x[1] = mul(odd, x[1] ^ mul(x[1] ^ y[1], high));
+        }
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn project_three(
+        a: &mut [u128],
+        b: &[u128],
+        c: &[u128],
+        base: &[u128],
+        scalars: [u128; 3],
+        beta: u128,
+    ) {
+        let [sx, sy, sz] = scalars;
+        for (((x, y), z), &w) in a
+            .chunks_exact_mut(2)
+            .zip(b.chunks_exact(2))
+            .zip(c.chunks_exact(2))
+            .zip(base)
+        {
+            let weights = [w, mul(w, beta)];
+            for i in 0..2 {
+                let v = sum(product(x[i], sx), sum(product(y[i], sy), product(z[i], sz)));
+                x[i] = mul(reduce(v), weights[i]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn add_scaled(target: &mut [u128], src: &[u128], lambda: u128) {
+        let n = target.len() & !3;
+        for (x, &y) in target[..n].iter_mut().zip(src) {
+            *x ^= mul(y, lambda);
+        }
+    }
+
+    // Independent lookups in the public fixed-base table feed a balanced
+    // product tree. The lookup indices are public projection coefficients.
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn fixed_power(x: u64, table: &[u128]) -> u128 {
+        let b = x.to_le_bytes();
+        let values: [u128; 8] = std::array::from_fn(|i| table[i * 256 + b[i] as usize]);
+        let a = mul(values[0], values[1]);
+        let b = mul(values[2], values[3]);
+        let c = mul(values[4], values[5]);
+        let d = mul(values[6], values[7]);
+        mul(mul(a, b), mul(c, d))
+    }
+
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn power_rows(c: &[u64], table: &[u128], out: &mut Vec<u128>) {
+        out.reserve(c.len());
+        for &v in c {
+            out.push(1 ^ fixed_power(v, table));
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) fn doubles(c: &[u64], q: u64, stride: usize, bits: usize) -> bool {
+        assert!(bits >= 3 && bits <= stride);
+        let half = vdupq_n_u64(q / 2);
+        let modulus = vdupq_n_u64(q);
+        for row in c.chunks_exact(stride) {
+            let mut ok = vdupq_n_u64(u64::MAX);
+            let mut start = 0;
+            loop {
+                // SAFETY: both two-word loads lie in the checked row.
+                let (a, b) = unsafe {
+                    (
+                        vld1q_u64(row.as_ptr().add(start)),
+                        vld1q_u64(row.as_ptr().add(start + 1)),
+                    )
+                };
+                let corr = vandq_u64(vcgtq_u64(a, half), modulus);
+                let twice = vsubq_u64(vaddq_u64(a, a), corr);
+                ok = vandq_u64(ok, vceqq_u64(twice, b));
+                if start == bits - 3 {
+                    break;
+                }
+                start = (start + 2).min(bits - 3);
+            }
+            if word(ok) != u128::MAX {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Four rows are interleaved so independent PMULL instructions can
+    // run while the preceding row's reduction is still in flight.
+    #[target_feature(enable = "neon,aes")]
+    pub(super) fn repeated(
+        c: &[u64],
+        q: u64,
+        neg_power: u128,
+        table: &[u128],
+        stride: usize,
+        bits: usize,
+        out: &mut Vec<u128>,
+    ) {
+        assert!(bits > 0 && (stride == bits || stride == bits + 1));
+        assert_eq!(c.len() % (4 * stride), 0);
+        let start = out.len();
+        out.reserve(c.len());
+        let dst = &mut out.spare_capacity_mut()[..c.len()];
+        for (rows, dst) in c
+            .chunks_exact(4 * stride)
+            .zip(dst.chunks_exact_mut(4 * stride))
+        {
+            let mut lane = [0; 4];
+            for j in 0..4 {
+                lane[j] = fixed_power(rows[j * stride], table);
+                if bits != stride {
+                    let sign = j * stride + bits;
+                    dst[sign].write(fixed_power(rows[sign], table) ^ 1);
+                }
+            }
+            for bit in 0..bits - 1 {
+                for j in 0..4 {
+                    let pos = j * stride + bit;
+                    dst[pos].write(lane[j] ^ 1);
+                    let sq = square(lane[j]);
+                    let corr = mul(sq, neg_power);
+                    let carry = vcgtq_u64(vdupq_n_u64(rows[pos]), vdupq_n_u64(q / 2));
+                    lane[j] = word(vbslq_u64(carry, lanes(corr), lanes(sq)));
+                }
+            }
+            for j in 0..4 {
+                dst[j * stride + bits - 1].write(lane[j] ^ 1);
+            }
+        }
+        // SAFETY: complete groups of four rows, with all power entries
+        // and the optional sign position initialized exactly once.
+        unsafe { out.set_len(start + c.len()) }
+    }
+}
+
 // A checked doubling run may use squarings plus the modulus-specific
 // correction. All other entries take the generic fixed-base table path.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn doubles(c: &[u64], q: u64, stride: usize, bits: usize) -> bool {
     if c.len() % (stride * 16) != 0 {
         return false;
@@ -703,7 +1122,7 @@ fn doubles(c: &[u64], q: u64, stride: usize, bits: usize) -> bool {
     if bits >= 9 && available() {
         // SAFETY: feature detected, all rows are complete, and the
         // kernel checks the width against the row length before loads.
-        return unsafe { x86::doubles(c, q, stride, bits) };
+        return unsafe { native::doubles(c, q, stride, bits) };
     }
     c.chunks_exact(stride).all(|r| {
         r[..bits].windows(2).all(|x| {
@@ -716,7 +1135,7 @@ fn doubles(c: &[u64], q: u64, stride: usize, bits: usize) -> bool {
 
 pub(super) fn power_rows(c: &[u64], table: &[u128], q: u64, neg_power: u128) -> Option<Vec<u128>> {
     assert_eq!(table.len(), 8 * 256);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if c.len() % 4 == 0 && available() {
         let mut out = Vec::with_capacity(c.len());
         let width = if RNS { 57 } else { 64 };
@@ -733,9 +1152,9 @@ pub(super) fn power_rows(c: &[u64], table: &[u128], q: u64, neg_power: u128) -> 
         unsafe {
             let mut segment = |input: &[u64], stride: usize, bits: usize| {
                 if bits > 0 && doubles(input, q, stride, bits) {
-                    x86::repeated(input, q, neg_power, table, stride, bits, &mut out);
+                    native::repeated(input, q, neg_power, table, stride, bits, &mut out);
                 } else {
-                    x86::power_rows(input, table, &mut out);
+                    native::power_rows(input, table, &mut out);
                 }
             };
             if c.len() >= offset + input {
@@ -766,10 +1185,10 @@ pub(super) fn project_leaves(
 ) {
     assert_eq!(left.len(), right.len());
     assert!(base.len() >= left.len().div_ceil(2));
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if left.len() % 8 == 0 && available() {
         // SAFETY: lengths checked, all features detected.
-        return unsafe { x86::project_leaves(left, right, base, high, beta) };
+        return unsafe { native::project_leaves(left, right, base, high, beta) };
     }
     for i in 0..left.len() {
         let w = if i % 2 == 0 {
@@ -793,11 +1212,11 @@ pub(super) fn project_three(
     assert_eq!(a.len(), c.len());
     assert!(base.len() >= a.len().div_ceil(2));
     let mut start = 0;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if available() {
         start = a.len() & !7;
         // SAFETY: checked lengths, full groups, and required CPU features.
-        unsafe { x86::project_three(&mut a[..start], b, c, base, scalars, beta) };
+        unsafe { native::project_three(&mut a[..start], b, c, base, scalars, beta) };
     }
     for i in start..a.len() {
         let sum = mul(a[i], scalars[0]) ^ mul(b[i], scalars[1]) ^ mul(c[i], scalars[2]);
@@ -845,10 +1264,10 @@ fn fused_rns_projection_matches_separate_coordinates() {
 pub(super) fn add_scaled(target: &mut [u128], src: &[u128], lambda: u128) {
     assert_eq!(target.len(), src.len());
     let mut start = 0;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if available() {
         // SAFETY: matching slices, all features detected.
-        unsafe { x86::add_scaled(target, src, lambda) };
+        unsafe { native::add_scaled(target, src, lambda) };
         start = target.len() / 4 * 4;
     }
     for i in start..target.len() {
@@ -886,10 +1305,10 @@ fn leaf_projection_and_scaled_differential() {
 pub(super) fn pair_products(b: &[u128], c: &[u128]) -> (Vec<u128>, Vec<u128>) {
     assert_eq!(b.len(), c.len());
     assert_eq!(b.len() % 2, 0);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if b.len() >= 8 && b.len() % 8 == 0 && available() {
         // SAFETY: complete groups, equal lengths, supported features.
-        return unsafe { x86::pair_products(b, c) };
+        return unsafe { native::pair_products(b, c) };
     }
     let mut even = Vec::with_capacity(b.len() / 2);
     let mut odd = Vec::with_capacity(b.len() / 2);
@@ -910,11 +1329,11 @@ pub(super) fn tensor(point: &[u128], beta: Option<u128>) -> Vec<u128> {
     }
     for &x in point {
         let n = v.len();
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if n >= 4 && available() {
             // SAFETY: n is a power of two; reserve the entire upper half.
             v.reserve(n);
-            unsafe { x86::expand_tensor(&mut v, x) };
+            unsafe { native::expand_tensor(&mut v, x) };
             continue;
         }
         for i in 0..n {
@@ -1003,7 +1422,7 @@ mod tests {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn doubling_weight_differential() {
     if !available() {
@@ -1046,7 +1465,7 @@ fn doubling_weight_differential() {
         }
         let mut expected = Vec::new();
         // SAFETY: complete input, supported features and full lookup table.
-        unsafe { x86::power_rows(&c, &table, &mut expected) };
+        unsafe { native::power_rows(&c, &table, &mut expected) };
         assert_eq!(power_rows(&c, &table, q, neg_power).unwrap(), expected);
         for j in [1, width / 2, width - 1] {
             c[offset + j] ^= 1;
@@ -1058,6 +1477,37 @@ fn doubling_weight_differential() {
             ));
             c[offset + j] ^= 1;
         }
+        // A server column has an arbitrary key prefix, 8-bit signed
+        // noise rows, and one wider signed row per ring coefficient.
+        let wide = super::super::params::WIDE;
+        let mut server = vec![0; super::super::params::SERVER_BITS];
+        let prefix = server.len() - (16 * M + wide) * 512;
+        let (key, noise) = server.split_at_mut(prefix);
+        for (i, v) in key.iter_mut().enumerate() {
+            *v = (i as u64).wrapping_mul(0x63a8294b4957cd4d) % q;
+        }
+        let (small, large) = noise.split_at_mut(16 * M * 512);
+        for (part, stride) in [(small, 8), (large, wide)] {
+            for (i, row) in part.chunks_exact_mut(stride).enumerate() {
+                let first = match i {
+                    0 => 0,
+                    1 => q / 2,
+                    2 => q / 2 + 1,
+                    3 => q - 1,
+                    _ => (i as u64).wrapping_mul(0x01cea2b44937f763) % q,
+                };
+                let mut a = first;
+                for v in &mut row[..stride - 1] {
+                    *v = a;
+                    a = (2 * a as u128 % q as u128) as u64;
+                }
+                row[stride - 1] = ((first as u128 + q as u128 - a as u128) % q as u128) as u64;
+            }
+        }
+        let mut expected = Vec::new();
+        // SAFETY: complete four-entry groups, full table and CPU guard above.
+        unsafe { native::power_rows(&server, &table, &mut expected) };
+        assert_eq!(power_rows(&server, &table, q, neg_power).unwrap(), expected);
     }
 }
 
@@ -1067,10 +1517,10 @@ pub(super) fn tree_cubic(b: &[u128], c: &[u128], w: &[u128], lo: u128, delta: u1
     assert_eq!(b.len(), w.len() * 2);
     assert_eq!(c.len(), b.len());
     let products = || {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if w.len() % 4 == 0 && available() {
             // SAFETY: group sizes, lengths, CPU features checked.
-            return unsafe { x86::weighted_pairs(b, c, w) };
+            return unsafe { native::weighted_pairs(b, c, w) };
         }
         let mut v = [0; 3];
         for (i, &x) in w.iter().enumerate() {

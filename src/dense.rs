@@ -2,6 +2,8 @@
 //! A row holds 25 lanes in x + 5*y order, each with 64 field elements.
 //! Only the first 1600 wire weights contribute. The public block vector
 //! remains separate and the caller folds it after the challenge.
+#[cfg(target_arch = "aarch64")]
+use super::simd::arm64;
 use crate::mul;
 const WIDTH: usize = 25 * 64;
 static ZERO: [u128; WIDTH] = [0; WIDTH];
@@ -74,7 +76,14 @@ pub(super) fn cached(
         } else {
             scalar_infinity(a, b, wire)
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        let inf = if arm64::available() {
+            // SAFETY: NEON and PMULL are available.
+            unsafe { neon_infinity(a, b, wire) }
+        } else {
+            scalar_infinity(a, b, wire)
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let inf = scalar_infinity(a, b, wire);
         let triple = interpolate_pair(values, i, x, inf);
         // Overwrite only after reading the two earlier rows.
@@ -118,6 +127,29 @@ pub(super) fn fold(rows: &mut Vec<u128>, x: u128) {
     #[cfg(not(target_arch = "x86_64"))]
     fold_scalar(rows, x);
     rows.truncate((rows.len() / WIDTH).div_ceil(2) * WIDTH);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+fn neon_infinity(a: &[u128], b: &[u128], wire: &[u128]) -> u128 {
+    // Five independent PMULL accumulators, one for each chi lane.
+    // Reduce the weighted sum only once, after all 1600 wires.
+    let mut acc = [arm64::Product::default(); 5];
+    let a = a[..WIDTH].as_chunks::<320>().0;
+    let b = b[..WIDTH].as_chunks::<320>().0;
+    let wire = wire[..WIDTH].as_chunks::<320>().0;
+    for y in 0..5 {
+        for z in 0..64 {
+            let delta: [u128; 5] = std::array::from_fn(|x| a[y][64 * x + z] ^ b[y][64 * x + z]);
+            for x in 0..5 {
+                let p = arm64::mul(delta[(x + 1) % 5], delta[(x + 2) % 5]);
+                acc[x] = arm64::sum(acc[x], arm64::product(wire[y][64 * x + z], p));
+            }
+        }
+    }
+    let left = arm64::sum(acc[0], acc[1]);
+    let right = arm64::sum(acc[2], acc[3]);
+    arm64::reduce(arm64::sum(arm64::sum(left, right), acc[4]))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -319,6 +351,29 @@ mod tests {
                 block[i] = block[2 * i] ^ mul(r, block[2 * i] ^ block[2 * i + 1]);
             }
             block.truncate(block.len() / 2);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_infinity_matches_scalar() {
+        if !arm64::available() {
+            return;
+        }
+        let mut state = 0x95ee8a8eff788ea8ddd5da099a38a4d5u128;
+        let mut draw = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 43;
+            state
+        };
+        let rows: Vec<_> = (0..5 * WIDTH).map(|_| draw()).collect();
+        let wire: Vec<_> = (0..2048).map(|_| draw()).collect();
+        let a = &rows[..WIDTH];
+        for b in [&rows[WIDTH..2 * WIDTH], &ZERO, a] {
+            // SAFETY: NEON and PMULL were checked above.
+            let actual = unsafe { neon_infinity(a, b, &wire) };
+            assert_eq!(actual, scalar_infinity(a, b, &wire));
         }
     }
 

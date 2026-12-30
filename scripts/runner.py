@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Beasley on one Linux CPU or check archived results with Python alone."""
+"""Run Beasley on a single thread or check archived results with Python alone."""
 
 import argparse
 import csv
@@ -22,11 +22,12 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTROL = (5, SEPARATE)
 CONFIGS = ROWS + [CONTROL]
 WARMUPS = 3
-FLAGS = "-C target-cpu=native"
+MAC = sys.platform == "darwin" and platform.machine() == "arm64"
+FLAGS = "-C target-cpu=native" + (" -C target-feature=+aes,+sha2,+neon" if MAC else "")
 # Keep temporary proof buffers available between rounds on glibc.
 # These apply only to the child measurement processes.
 ALLOCATOR = {"MALLOC_MMAP_THRESHOLD_": str(32 << 20),
-             "MALLOC_TRIM_THRESHOLD_": str(256 << 20)}
+             "MALLOC_TRIM_THRESHOLD_": str(256 << 20)} if not MAC else {}
 
 
 def sha256(file):
@@ -56,23 +57,37 @@ def features(key):
 
 
 def environment(cpu):
-    info = {}
-    for block in Path("/proc/cpuinfo").read_text().split("\n\n"):
-        entry = {k.strip(): v.strip() for k, v in
-                 (line.split(":", 1) for line in block.splitlines() if ":" in line)}
-        if entry.get("processor") == str(cpu):
-            info = entry
-            break
-    flags = set(info.get("flags", "").split())
-    relevant = {"avx", "avx2", "pclmulqdq", "vpclmulqdq", "sha_ni", "gfni", "aes", "vaes", "bmi2"}
-    relevant.update(f for f in flags if f.startswith("avx512"))
+    if MAC:
+        # Read the public model name only. No hardware identifiers are saved.
+        details = subprocess.check_output(["/usr/sbin/system_profiler", "SPHardwareDataType"], text=True)
+        chip = re.search(r"Apple M[0-9]+(?: (?:Max|Pro|Ultra))?", details)
+        model = chip.group() if chip else "Apple Silicon"
+        cfg = subprocess.check_output(["rustc", "--print", "cfg", *FLAGS.split()], text=True)
+        cpu_features = sorted(re.findall(r'target_feature="(aes|neon|sha2|sha3)"', cfg))
+        if not {"aes", "neon", "sha2"}.issubset(cpu_features):
+            raise ValueError("the AArch64 build needs NEON, PMULL and SHA2")
+    else:
+        info = {}
+        for block in Path("/proc/cpuinfo").read_text().split("\n\n"):
+            entry = {k.strip(): v.strip() for k, v in
+                     (line.split(":", 1) for line in block.splitlines() if ":" in line)}
+            if entry.get("processor") == str(cpu):
+                info = entry
+                break
+        flags = set(info.get("flags", "").split())
+        relevant = {"avx", "avx2", "pclmulqdq", "vpclmulqdq", "sha_ni", "gfni", "aes", "vaes", "bmi2"}
+        relevant.update(f for f in flags if f.startswith("avx512"))
+        model = info.get("model name", "unknown")
+        cpu_features = sorted(flags & relevant)
     data = {
-        "os": "Linux",
+        "os": "macOS" if MAC else "Linux",
+        "os_version": platform.mac_ver()[0] if MAC else platform.release().split("-")[0],
+        "affinity": "OS scheduled" if MAC else "pinned",
         "kernel": platform.release().split("-")[0],
         "architecture": platform.machine(),
         "cpu": cpu,
-        "processor": info.get("model name", "unknown"),
-        "cpu_features": sorted(flags & relevant),
+        "processor": model,
+        "cpu_features": cpu_features,
         "rustflags": FLAGS,
         "rayon_threads": 1,
         "allocator_env": ALLOCATOR,
@@ -136,17 +151,23 @@ def check(out):
 
 
 def run(mode, out, cpu):
-    if sys.platform != "linux":
-        raise ValueError("benchmarks require Linux CPU affinity. Use 'check' to inspect archived results.")
-    allowed = os.sched_getaffinity(0)
-    if cpu is None:
-        cpu = min(allowed)
-    if cpu not in allowed:
-        raise ValueError(f"logical CPU {cpu} is unavailable. Allowed CPUs: {sorted(allowed)}")
+    if MAC:
+        if cpu is not None:
+            raise ValueError("--cpu is Linux only. On macOS omit it for a single OS-scheduled thread.")
+        allowed = None
+    elif sys.platform == "linux" and platform.machine() == "x86_64":
+        allowed = os.sched_getaffinity(0)
+        if cpu is None:
+            cpu = min(allowed)
+        if cpu not in allowed:
+            raise ValueError(f"logical CPU {cpu} is unavailable. Allowed CPUs: {sorted(allowed)}")
+    else:
+        raise ValueError("use Linux x86-64 or macOS arm64 for timing, or check saved data offline")
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"choose a new or empty output directory. Refusing to overwrite {out}")
     out.mkdir(parents=True, exist_ok=True)
-    print(f"Mode {mode}, logical CPU {cpu}, output {out}", flush=True)
+    scheduling = "OS-scheduled thread" if MAC else f"logical CPU {cpu}"
+    print(f"Mode {mode}, {scheduling}, output {out}", flush=True)
     configs = [ROWS[0]] if mode == "smoke" else CONFIGS
     warmups, trials = {"smoke": (0, 1), "full": (WARMUPS, TRIALS), "test": (0, 0)}[mode]
     env = dict(os.environ, RUSTFLAGS=FLAGS, RAYON_NUM_THREADS="1")
@@ -167,9 +188,10 @@ def run(mode, out, cpu):
         meta["binary_sha256"] = {features(key): sha256(path) for key, path in binaries.items()}
         # Pin only the protocol runs. No build or network access in the measured loop.
         env.update(ALLOCATOR)
-        os.sched_setaffinity(0, {cpu})
+        if allowed is not None:
+            os.sched_setaffinity(0, {cpu})
         try:
-            if os.sched_getaffinity(0) != {cpu}:
+            if allowed is not None and os.sched_getaffinity(0) != {cpu}:
                 raise RuntimeError("could not pin the measurement process")
             for key, binary in binaries.items():
                 print(f"Running m={key[0]} {key[1]}", flush=True)
@@ -182,7 +204,8 @@ def run(mode, out, cpu):
                 destination = control_rows if key == CONTROL else main_rows
                 destination.extend(rows[i] for i in range(1, trials + 1))
         finally:
-            os.sched_setaffinity(0, allowed)
+            if allowed is not None:
+                os.sched_setaffinity(0, allowed)
     files = []
     if mode != "test":
         write_trials(out / "samples.csv", main_rows)
@@ -217,7 +240,7 @@ def main():
     parser.add_argument("mode", choices=("smoke", "full", "check", "test"),
                         help="one trial, all measurements, offline report check, or protocol self-tests")
     parser.add_argument("--out", type=Path, help="write a new run here or check an existing full run")
-    parser.add_argument("--cpu", type=int, help="logical CPU to pin (default: first allowed CPU)")
+    parser.add_argument("--cpu", type=int, help="Linux logical CPU to pin (default: first allowed CPU)")
     if len(sys.argv) == 1:
         parser.print_help()
         return
@@ -225,6 +248,8 @@ def main():
     try:
         if args.mode == "check":
             check(args.out or ROOT / "results")
+            if args.out is None:
+                check(ROOT / "results" / "macos")
         else:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             run(args.mode, args.out or ROOT / "runs" / f"{args.mode}-{stamp}", args.cpu)

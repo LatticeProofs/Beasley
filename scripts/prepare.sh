@@ -14,7 +14,7 @@ prepare_longfellow() (
         git -C "$stage" fetch --quiet --depth=1 origin "$revision"
         git -C "$stage" checkout --quiet --detach "$revision"
         git -C "$stage" apply "$base/longfellow.patch"
-        mv -T -- "$stage" upstream
+        mv "$stage" upstream
         trap - EXIT
     fi
     if [[ $(git -C upstream rev-parse HEAD) != "$revision" ]]; then

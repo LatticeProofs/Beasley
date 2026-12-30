@@ -341,6 +341,12 @@ pub(super) fn expand(rows: &[[u64; 25]], x: u128, y: u128, z: u128) -> Vec<u128>
             unsafe { expand_vector(a, &basis, dst.try_into().unwrap()) };
             continue;
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON is available and the output contains 1600 fields.
+            unsafe { expand_neon(a, &basis, dst.try_into().unwrap()) };
+            continue;
+        }
         expand_scalar(a, &basis, dst);
     }
     out
@@ -351,6 +357,36 @@ fn expand_scalar(a: [&[u64; 25]; 8], basis: &[u128; 8], dst: &mut [u128]) {
         *v = (0..8).fold(0, |acc, k| {
             acc ^ (basis[k] & 0u128.wrapping_sub(((a[k][i / 64] >> (i % 64)) & 1) as u128))
         });
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn expand_neon(a: [&[u64; 25]; 8], basis: &[u128; 8], dst: &mut [u128; 1600]) {
+    use std::arch::aarch64::*;
+    // Contract two wires together. Neither the memory addresses nor the
+    // order in which the eight basis elements are used depend on row bits.
+    let low = basis.map(|x| vdupq_n_u64(x as u64));
+    let high = basis.map(|x| vdupq_n_u64((x >> 64) as u64));
+    for j in 0..25 {
+        let words = a.map(|row| vdupq_n_u64(row[j]));
+        let mut mask = vcombine_u64(vdup_n_u64(1), vdup_n_u64(2));
+        for z in (0..64).step_by(2) {
+            let mut lo = vdupq_n_u64(0);
+            let mut hi = vdupq_n_u64(0);
+            for k in 0..8 {
+                let selected = vtstq_u64(words[k], mask);
+                lo = veorq_u64(lo, vandq_u64(low[k], selected));
+                hi = veorq_u64(hi, vandq_u64(high[k], selected));
+            }
+            // SAFETY: z <= 62. Each zipped pair is one little-endian u128.
+            unsafe {
+                let dst = dst.as_mut_ptr().add(64 * j + z);
+                vst1q_u64(dst.cast(), vzip1q_u64(lo, hi));
+                vst1q_u64(dst.add(1).cast(), vzip2q_u64(lo, hi));
+            }
+            mask = vshlq_n_u64::<2>(mask);
+        }
     }
 }
 
@@ -409,5 +445,28 @@ fn packed_trace_and_expansion_agree_with_full_trace() {
             let four = |k: usize| pair(k) ^ crate::mul(pair(k) ^ pair(k + 2), y);
             assert_eq!(v, four(0) ^ crate::mul(four(0) ^ four(4), z));
         }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_endian = "little"))]
+#[test]
+fn neon_expand_matches_scalar_for_partial_groups() {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return;
+    }
+    let rows: [[u64; 25]; 8] = std::array::from_fn(|k| {
+        std::array::from_fn(|j| 0x8000_0000_0000_0001u64.rotate_left((j * 7 + k * 13) as u32))
+    });
+    let basis = std::array::from_fn(|i| {
+        0x428549bc6c2b302ea5219eac79cfa318u128.rotate_left((19 * i) as u32)
+    });
+    for n in 0..=8 {
+        let a = std::array::from_fn(|i| rows[..n].get(i).unwrap_or(&[0; 25]));
+        let mut scalar = [0u128; 1600];
+        let mut vector = [u128::MAX; 1600];
+        expand_scalar(a, &basis, &mut scalar);
+        // SAFETY: the CPU feature was checked above.
+        unsafe { expand_neon(a, &basis, &mut vector) };
+        assert_eq!(vector, scalar, "partial group of {n}");
     }
 }

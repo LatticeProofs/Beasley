@@ -182,7 +182,206 @@ pub(super) unsafe fn dot_numerators(rows: &mut [u128; 128], v: &[u128; 128]) -> 
     z[0] ^ z[1] ^ z[2] ^ z[3]
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(super) use arm::{available, dot_numerators, pack, transform};
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod arm {
+    use std::arch::aarch64::*;
+
+    pub(crate) fn available() -> bool {
+        std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+    }
+
+    /// Pack 128 Boolean bytes in eight vectors. Three pairwise-add stages
+    /// combine groups of eight disjoint bit positions into a byte.
+    ///
+    /// # Safety
+    /// The caller must first check that `available()` returns true.
+    #[target_feature(enable = "neon,aes")]
+    pub(crate) unsafe fn pack(bits: &[bool]) -> Vec<u128> {
+        let weights = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+        let mut out = Vec::with_capacity(bits.len().div_ceil(128));
+        let mut chunks = bits.chunks_exact(128);
+        for chunk in chunks.by_ref() {
+            let mut pairs = [vdupq_n_u8(0); 4];
+            for (pair, b) in pairs.iter_mut().zip(chunk.chunks_exact(32)) {
+                // SAFETY: bool occupies one byte containing 0 or 1. Each
+                // source holds 32 readable bytes. NEON permits unaligned loads.
+                let (lo, hi) = unsafe {
+                    (
+                        vld1q_u8(b.as_ptr().cast()),
+                        vld1q_u8(b.as_ptr().add(16).cast()),
+                    )
+                };
+                *pair = vpaddq_u8(vmulq_u8(lo, weights), vmulq_u8(hi, weights));
+            }
+            let lo = vpaddq_u8(pairs[0], pairs[1]);
+            let hi = vpaddq_u8(pairs[2], pairs[3]);
+            out.push(vreinterpretq_p128_u8(vpaddq_u8(lo, hi)));
+        }
+        if !chunks.remainder().is_empty() {
+            out.push(
+                chunks
+                    .remainder()
+                    .iter()
+                    .enumerate()
+                    .fold(0, |word, (i, &b)| word | ((b as u128) << i)),
+            );
+        }
+        out
+    }
+
+    /// Transpose the 128 by 128 bit matrix and correct the trace-dual
+    /// numerators. Each vector holds a complete polynomial-basis row.
+    #[target_feature(enable = "neon,aes")]
+    fn numerators(rows: &mut [u128; 128]) {
+        // Swap the matching row and column index bits from high to low.
+        // TRN interleaves even or odd lanes for the four largest distances.
+        macro_rules! lanes {
+            ($n:literal, $cast:ident, $back:ident, $even:ident, $odd:ident) => {
+                for group in rows.chunks_exact_mut(2 * $n) {
+                    let (lo, hi) = group.split_at_mut($n);
+                    for (a, b) in lo.iter_mut().zip(hi) {
+                        let (u, v) = (
+                            $cast(vreinterpretq_u64_p128(*a)),
+                            $cast(vreinterpretq_u64_p128(*b)),
+                        );
+                        *a = vreinterpretq_p128_u64($back($even(u, v)));
+                        *b = vreinterpretq_p128_u64($back($odd(u, v)));
+                    }
+                }
+            };
+        }
+        let same = |v: uint64x2_t| v;
+        lanes!(64, same, same, vtrn1q_u64, vtrn2q_u64);
+        lanes!(
+            32,
+            vreinterpretq_u32_u64,
+            vreinterpretq_u64_u32,
+            vtrn1q_u32,
+            vtrn2q_u32
+        );
+        lanes!(
+            16,
+            vreinterpretq_u16_u64,
+            vreinterpretq_u64_u16,
+            vtrn1q_u16,
+            vtrn2q_u16
+        );
+        lanes!(
+            8,
+            vreinterpretq_u8_u64,
+            vreinterpretq_u64_u8,
+            vtrn1q_u8,
+            vtrn2q_u8
+        );
+        macro_rules! bits {
+            ($n:literal) => {{
+                let mask = vdupq_n_u64(u64::MAX / ((1u64 << $n) + 1));
+                for group in rows.chunks_exact_mut(2 * $n) {
+                    let (lo, hi) = group.split_at_mut($n);
+                    for (a, b) in lo.iter_mut().zip(hi) {
+                        let (u, v) = (vreinterpretq_u64_p128(*a), vreinterpretq_u64_p128(*b));
+                        let t = vandq_u64(mask, veorq_u64(vshrq_n_u64::<$n>(u), v));
+                        *a = vreinterpretq_p128_u64(veorq_u64(u, vshlq_n_u64::<$n>(t)));
+                        *b = vreinterpretq_p128_u64(veorq_u64(v, t));
+                    }
+                }
+            }};
+        }
+        bits!(4);
+        bits!(2);
+        bits!(1);
+        for v in rows {
+            // Numerator = u + (u >> 121) + (u >> 126) + (u >> 127).
+            let u = vreinterpretq_u64_p128(*v);
+            let hi = vextq_u64::<1>(u, vdupq_n_u64(0));
+            *v = vreinterpretq_p128_u64(veorq_u64(
+                veorq_u64(u, vshrq_n_u64::<57>(hi)),
+                veorq_u64(vshrq_n_u64::<62>(hi), vshrq_n_u64::<63>(hi)),
+            ));
+        }
+    }
+
+    // Karatsuba over GF(2)[X]. The middle product is kept in its unreduced
+    // form so a whole dot product can share a single reduction.
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn parts(a: u128, b: u128) -> [uint64x2_t; 3] {
+        let (u, v) = (vreinterpretq_u64_p128(a), vreinterpretq_u64_p128(b));
+        let ux = veorq_u64(u, vextq_u64::<1>(u, u));
+        let vx = veorq_u64(v, vextq_u64::<1>(v, v));
+        [
+            vreinterpretq_u64_p128(vmull_p64(vgetq_lane_u64::<0>(u), vgetq_lane_u64::<0>(v))),
+            vreinterpretq_u64_p128(vmull_p64(vgetq_lane_u64::<0>(ux), vgetq_lane_u64::<0>(vx))),
+            vreinterpretq_u64_p128(vmull_high_p64(
+                vreinterpretq_p64_u64(u),
+                vreinterpretq_p64_u64(v),
+            )),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn fold(v: uint64x2_t) -> uint64x2_t {
+        let top = vmull_high_p64(
+            vreinterpretq_p64_u64(v),
+            vreinterpretq_p64_u64(vdupq_n_u64(0x87)),
+        );
+        veorq_u64(
+            vextq_u64::<1>(vdupq_n_u64(0), v),
+            vreinterpretq_u64_p128(top),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn reduce([lo, both, hi]: [uint64x2_t; 3]) -> u128 {
+        // Fold X^128 = X^7 + X^2 + X + 1 twice, starting at bit 192.
+        let mid = veorq_u64(veorq_u64(lo, both), veorq_u64(hi, fold(hi)));
+        vreinterpretq_p128_u64(veorq_u64(lo, fold(mid)))
+    }
+
+    /// Apply the trace-dual basis change and multiply each column by scale.
+    ///
+    /// # Safety
+    /// The caller must first check that `available()` returns true.
+    #[target_feature(enable = "neon,aes")]
+    pub(crate) unsafe fn transform(rows: &mut [u128; 128], scale: u128) {
+        numerators(rows);
+        for v in rows {
+            *v = reduce(parts(*v, scale));
+        }
+    }
+
+    /// Contract the trace-dual numerators with a pre-scaled vector.
+    ///
+    /// # Safety
+    /// The caller must first check that `available()` returns true.
+    #[target_feature(enable = "neon,aes")]
+    pub(crate) unsafe fn dot_numerators(rows: &mut [u128; 128], v: &[u128; 128]) -> u128 {
+        numerators(rows);
+        let mut sum = [vdupq_n_u64(0); 3];
+        for (&a, &b) in rows.iter().zip(v) {
+            let [l, m, h] = parts(a, b);
+            sum[0] = veorq_u64(sum[0], l);
+            sum[1] = veorq_u64(sum[1], m);
+            sum[2] = veorq_u64(sum[2], h);
+        }
+        reduce(sum)
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )
+))]
 mod tests {
     use super::*;
     #[test]
@@ -240,6 +439,91 @@ mod tests {
                     crate::mul(d, u ^ (u >> 121) ^ (u >> 126) ^ (u >> 127))
                 );
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_endian = "little"))]
+mod arm_tests {
+    use super::*;
+
+    // A scalar reference independent of both the production field and PMULL.
+    fn product(mut a: u128, mut b: u128) -> u128 {
+        let mut z = 0;
+        for _ in 0..128 {
+            if b & 1 != 0 {
+                z ^= a;
+            }
+            b >>= 1;
+            a = (a << 1) ^ if a >> 127 == 0 { 0 } else { 0x87 };
+        }
+        z
+    }
+
+    #[test]
+    fn unaligned_pack_handles_every_tail_length() {
+        if !available() {
+            return;
+        }
+        let mut input = [false; 387];
+        for (i, bit) in input.iter_mut().enumerate() {
+            *bit = ((i * 193 + 17) % 257) & 4 != 0;
+        }
+        for n in 0..=384 {
+            let bits = &input[3..3 + n];
+            // SAFETY: available() verifies the target features. Unaligned
+            // slices are supported, including an empty final chunk.
+            let got = unsafe { pack(bits) };
+            assert_eq!(got.len(), n.div_ceil(128));
+            for i in 0..got.len() * 128 {
+                let expected = bits.get(i).copied().unwrap_or(false);
+                assert_eq!((got[i / 128] >> (i % 128)) & 1, expected as u128);
+            }
+        }
+    }
+
+    #[test]
+    fn forward_and_transposed_projection_match_scalar() {
+        if !available() {
+            return;
+        }
+        let mut seed = 0xe0d4_f752_ebb1_8a53_34c1_22a2_07ef_1639u128;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 27;
+            seed
+        };
+        let gamma: [u128; 128] = std::array::from_fn(|_| next());
+        for scale in [0, 1, 1 << 127, u128::MAX, next()] {
+            let scaled = gamma.map(|v| product(v, scale));
+            let mut actual_transpose = [0u128; 128];
+            let mut expected_transpose = [0u128; 128];
+            for width in [128, 128, 41] {
+                let mut tile = [0u128; 128];
+                tile[128 - width..].fill_with(&mut next);
+                let word = next();
+                let mut expected_dot = 0;
+                for i in 0..128 {
+                    let mut u = 0;
+                    for (j, &row) in tile.iter().enumerate() {
+                        u |= ((row >> i) & 1) << j;
+                    }
+                    let coeff = product(scale, u ^ (u >> 121) ^ (u >> 126) ^ (u >> 127));
+                    expected_dot ^= product(gamma[i], coeff);
+                    expected_transpose[i] ^= product(word, coeff);
+                }
+                let mut copy = tile;
+                // SAFETY: feature checks above, both inputs span 128 rows.
+                let actual_dot = unsafe { dot_numerators(&mut copy, &scaled) };
+                assert_eq!(actual_dot, expected_dot);
+                // SAFETY: same features, complete tile with zero padding.
+                unsafe { transform(&mut tile, product(scale, word)) };
+                for (v, t) in actual_transpose.iter_mut().zip(tile) {
+                    *v ^= t;
+                }
+            }
+            assert_eq!(actual_transpose, expected_transpose);
         }
     }
 }

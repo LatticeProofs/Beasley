@@ -77,6 +77,54 @@ index 041843200852..83782816d5ed 100644
                  continue;
              }
              let factor = a[i][j].clone();
+diff --git a/rust/src/runtime/algebra/range_interpolation/binary.rs b/rust/src/runtime/algebra/range_interpolation/binary.rs
+index 8fff4d525ad1..ae860bab186c 100644
+--- a/rust/src/runtime/algebra/range_interpolation/binary.rs
++++ b/rust/src/runtime/algebra/range_interpolation/binary.rs
+@@ -561,6 +561,27 @@ impl<'a, F: RuntimeBinaryField<E = Gf2_128>> RangeInterpolatorFactory<F>
+ impl<F> EvaluationDomain<F> for BinaryInterpolatorFactory<'_, F>
+ where F: RuntimeBinaryField<E = Gf2_128> + SerializableField
+ {
++    fn source_scales(&self, xs: &[Gf2_128], make: impl FnOnce() -> Vec<Gf2_128>) -> Vec<Gf2_128> {
++        // Two ranges per party. Only fixed binary domain points and
++        // their public denominators are retained, never oracle queries.
++        type Scales = Vec<(Vec<Gf2_128>, Vec<Gf2_128>)>;
++        std::thread_local! {
++            static CACHE: std::cell::RefCell<Scales> = const { std::cell::RefCell::new(Vec::new()) };
++        }
++        CACHE.with(|cache| {
++            let mut cache = cache.borrow_mut();
++            if let Some((_, values)) = cache.iter().find(|(points, _)| points == xs) {
++                return values.clone();
++            }
++            let values = make();
++            if cache.len() == 4 {
++                cache.remove(0);
++            }
++            cache.push((xs.to_vec(), values.clone()));
++            values
++        })
++    }
++
+     fn field(&self) -> &F {
+         self.field
+     }
+diff --git a/rust/src/runtime/algebra/range_interpolation/domain.rs b/rust/src/runtime/algebra/range_interpolation/domain.rs
+index b1fba197b93a..3ea44089cad3 100644
+--- a/rust/src/runtime/algebra/range_interpolation/domain.rs
++++ b/rust/src/runtime/algebra/range_interpolation/domain.rs
+@@ -62,6 +62,11 @@ impl<F: RuntimeField, D: RangeInterpolatorFactory<F> + ?Sized> RangeInterpolator
+ /// Stable identity of the field and fixed point ordering, independent of the
+ /// interpolation algorithm. This metadata introduces no evaluation points.
+ pub trait EvaluationDomain<F: RuntimeField>: RangeInterpolatorFactory<F> {
++    /// Reuse interpolation scales only for identical public source points.
++    fn source_scales(&self, _xs: &[F::E], make: impl FnOnce() -> Vec<F::E>) -> Vec<F::E> {
++        make()
++    }
++
+     /// The arithmetic instance used by this domain's interpolation plans.
+     /// Protocol callers derive their field from here, so runtime-configured
+     /// moduli cannot accidentally disagree between interpolation and checks.
 diff --git a/rust/src/runtime/v2/dual_packing/generic.rs b/rust/src/runtime/v2/dual_packing/generic.rs
 index 3253f01be844..dae1f29078f3 100644
 --- a/rust/src/runtime/v2/dual_packing/generic.rs
@@ -137,10 +185,27 @@ index cfd4a1cd2e4a..25381dbb30ae 100644
      // Frobenius differences have zero trace, and an honest input claim makes
      // the first two terms' traces cancel coordinate by coordinate.
 diff --git a/rust/src/runtime/v2/polygero/verifier.rs b/rust/src/runtime/v2/polygero/verifier.rs
-index c47e61e3340a..346eddfbafb1 100644
+index c47e61e3340a..4ba22a6f1b01 100644
 --- a/rust/src/runtime/v2/polygero/verifier.rs
 +++ b/rust/src/runtime/v2/polygero/verifier.rs
-@@ -97,6 +97,20 @@ impl<L: VerifierParticipants> JointPolygeroVerifier<L> {
+@@ -1,5 +1,7 @@
+ // Copyright 2026 Google LLC. SPDX-License-Identifier: Apache-2.0
+ //! Authenticate the shared columns, then check each field's equations.
++#[cfg(feature = "check-interpolation")]
++use crate::runtime::algebra::range_interpolation::InterpolationPlan;
+ use core::marker::PhantomData;
+ 
+ use sha2::Digest as _;
+@@ -12,7 +14,7 @@ use crate::runtime::v2::transcript::{Transcript, Unverified, VerifiedProof};
+ use crate::runtime::{
+     algebra::{
+         blas,
+-        range_interpolation::{interpolate_range, EvaluationDomain, InterpolationPlan},
++        range_interpolation::{interpolate_range, EvaluationDomain},
+         RuntimeField,
+     },
+     v2::{
+@@ -97,6 +99,20 @@ impl<L: VerifierParticipants> JointPolygeroVerifier<L> {
          p.participants.validate_statements(&statements)?;
          let weights = p.weights_for(&statements, &mut t.transcript());
          let indices = p.queries(&proof.bodies, &mut t.transcript());
@@ -161,7 +226,7 @@ index c47e61e3340a..346eddfbafb1 100644
          let leaves: Vec<_> = indices
              .iter()
              .enumerate()
-@@ -118,12 +132,7 @@ impl<L: VerifierParticipants> JointPolygeroVerifier<L> {
+@@ -118,37 +134,92 @@ impl<L: VerifierParticipants> JointPolygeroVerifier<L> {
              &proof.opening.path,
              &leaves,
          )
@@ -172,10 +237,54 @@ index c47e61e3340a..346eddfbafb1 100644
 -            .check(&proof.bodies, &statements, &weights, &indices)?;
 -        Ok(())
 +        .map_err(|e| PolygeroError(e.to_string()))
++    }
++}
++/// Lagrange rows at exactly the verifier's authenticated positions.
++/// Prefix and suffix products also handle queries inside the source range:
++/// no division by (query - source) is needed at those points.
++fn queried_basis<F: RuntimeField, D: EvaluationDomain<F>>(
++    source: std::ops::Range<usize>,
++    offset: usize,
++    indices: &[usize],
++    domain: &D,
++    f: &F,
++) -> (Vec<Vec<F::E>>, Vec<F::E>) {
++    let xs: Vec<_> = source.map(|i| domain.point(i)).collect();
++    let scale = domain.source_scales(&xs, || {
++        let mut denom = vec![f.one(); xs.len()];
++        for (i, x) in xs.iter().enumerate() {
++            for (j, y) in xs.iter().enumerate() {
++                if i != j {
++                    f.mul(&mut denom[i], &f.subf(x, y));
++                }
++            }
++        }
++        crate::runtime::algebra::batch_inverse(&denom, f)
++    });
++    let mut basis = Vec::with_capacity(indices.len());
++    let mut vanishing = Vec::with_capacity(indices.len());
++    for &i in indices {
++        let z = domain.point(offset + i);
++        let mut row = Vec::with_capacity(xs.len());
++        let mut prefix = f.one();
++        for x in &xs {
++            row.push(prefix.clone());
++            f.mul(&mut prefix, &f.subf(&z, x));
++        }
++        vanishing.push(prefix);
++        let mut suffix = f.one();
++        for j in (0..xs.len()).rev() {
++            f.mul(&mut row[j], &f.mulf(&suffix, &scale[j]));
++            f.mul(&mut suffix, &f.subf(&z, &xs[j]));
++        }
++        basis.push(row);
      }
++    (basis, vanishing)
  }
++
  fn verify_primary_response<F: RuntimeField, D: EvaluationDomain<F>>(
-@@ -132,11 +141,12 @@ fn verify_primary_response<F: RuntimeField, D: EvaluationDomain<F>>(
+     param: &PolygeroParam,
+     response: &[F::E],
      indices: &[usize],
      batching_samples: &[Vec<F::E>],
      opened: &[F::E],
@@ -186,10 +295,19 @@ index c47e61e3340a..346eddfbafb1 100644
      let g = param.geom;
 -    let mut expected = opened_row(param, opened, param.fstar_row()).to_vec();
 +    let mut expected = vec![f.zero(); indices.len()];
++    let (basis, _) = queried_basis(param.oracle_prefix(g.s + 1), g.k, indices, domain, f);
++    #[cfg(feature = "check-interpolation")]
      let encoder = domain.make_range(param.oracle_prefix(g.s + 1), param.oracle_range());
      for row in param.batched_rows() {
-         let extended = encoder.apply(&batching_samples[row]);
-@@ -145,10 +155,20 @@ fn verify_primary_response<F: RuntimeField, D: EvaluationDomain<F>>(
+-        let extended = encoder.apply(&batching_samples[row]);
+-        let coefficients = blas::gather(indices, &extended);
++        let coefficients: Vec<_> = basis
++            .iter()
++            .map(|w| blas::dot(w, &batching_samples[row], f))
++            .collect();
++        #[cfg(feature = "check-interpolation")]
++        assert!(coefficients == blas::gather(indices, &encoder.apply(&batching_samples[row])));
+         let w = opened_row(param, opened, row);
          blas::vaxpy(&mut expected, &coefficients, w, f);
      }
      let h = interpolate_range(g.k, response, param.oracle_range(), domain);
@@ -214,7 +332,7 @@ index c47e61e3340a..346eddfbafb1 100644
  }
  
  fn verify_arithmetic<F: RuntimeField, D: EvaluationDomain<F>>(
-@@ -158,6 +178,7 @@ fn verify_arithmetic<F: RuntimeField, D: EvaluationDomain<F>>(
+@@ -158,6 +229,7 @@ fn verify_arithmetic<F: RuntimeField, D: EvaluationDomain<F>>(
      rows: &[Vec<F::E>],
      opened: &[F::E],
      tau: &F::E,
@@ -222,13 +340,23 @@ index c47e61e3340a..346eddfbafb1 100644
      domain: &D,
      f: &F,
  ) -> Result<(), PolygeroError> {
-@@ -172,11 +193,25 @@ fn verify_arithmetic<F: RuntimeField, D: EvaluationDomain<F>>(
+@@ -170,13 +242,32 @@ fn verify_arithmetic<F: RuntimeField, D: EvaluationDomain<F>>(
+     let sum = f.addf(&blas::dot1(&z[g.t..g.k], f), tau);
+     ensure(f.is_zero(&sum), "Polygero global arithmetic sum failed")?;
      let actual = blas::gather(indices, &z[g.k..]);
-     let mut expected = constraint_sum(param, rows, indices, opened, domain, f);
-     let vanishing = blas::gather(indices, &super::polynomials::vanishing(&g, domain, f));
+-    let mut expected = constraint_sum(param, rows, indices, opened, domain, f);
+-    let vanishing = blas::gather(indices, &super::polynomials::vanishing(&g, domain, f));
 -    let u = opened_row(param, opened, param.u_row());
 -    blas::vaxpy(&mut expected, &vanishing, u, f);
-     let selector = blas::gather(indices, &super::polynomials::selector(&g, domain, f));
+-    let selector = blas::gather(indices, &super::polynomials::selector(&g, domain, f));
++    let (basis, vanishing) = queried_basis(0..g.k, g.k, indices, domain, f);
++    let selector: Vec<_> = basis.iter().map(|w| blas::dot1(&w[g.t..], f)).collect();
++    #[cfg(feature = "check-interpolation")]
++    {
++        assert!(vanishing == blas::gather(indices, &super::polynomials::vanishing(&g, domain, f)));
++        assert!(selector == blas::gather(indices, &super::polynomials::selector(&g, domain, f)));
++    }
++    let mut expected = constraint_sum(param, rows, indices, opened, domain, f, &basis);
      let m = opened_row(param, opened, param.m_row());
      blas::vaxpy(&mut expected, &selector, m, f);
 +    let u: &[F::E] = match recover_u {
@@ -250,7 +378,29 @@ index c47e61e3340a..346eddfbafb1 100644
      ensure(actual == expected, "Polygero arithmetic check failed")
  }
  
-@@ -221,14 +256,79 @@ pub(super) fn check_response<F: RuntimeField, D: EvaluationDomain<F>>(
+@@ -187,13 +278,17 @@ fn constraint_sum<F: RuntimeField, D: EvaluationDomain<F>>(
+     opened: &[F::E],
+     domain: &D,
+     f: &F,
++    basis: &[Vec<F::E>],
+ ) -> Vec<F::E> {
+-    let g = param.geom;
+-    let encoder = domain.make_range(0..g.k, param.oracle_range());
++    #[cfg(not(feature = "check-interpolation"))]
++    let _ = domain;
++    #[cfg(feature = "check-interpolation")]
++    let encoder = domain.make_range(0..param.geom.k, param.oracle_range());
+     let mut sum = vec![f.zero(); indices.len()];
+     for (row, values) in rows.iter().enumerate() {
+-        let extended = encoder.apply(values);
+-        let row_values = blas::gather(indices, &extended);
++        let row_values: Vec<_> = basis.iter().map(|w| blas::dot(w, values, f)).collect();
++        #[cfg(feature = "check-interpolation")]
++        assert!(row_values == blas::gather(indices, &encoder.apply(values)));
+         let w = opened_row(param, opened, param.data_start() + row);
+         blas::vaxpy(&mut sum, &row_values, w, f);
+     }
+@@ -221,14 +316,79 @@ pub(super) fn check_response<F: RuntimeField, D: EvaluationDomain<F>>(
          indices,
          &challenge.batching_samples,
          &body.rows,

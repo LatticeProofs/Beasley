@@ -24,6 +24,7 @@ m9 = []
 m11 = []
 joint-gkr = []
 aligned = ["joint-gkr"]
+check-interpolation = []
 
 [dependencies]
 blake3 = "1.8"

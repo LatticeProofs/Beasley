@@ -39,6 +39,11 @@ impl Dot {
             // SAFETY: CPU feature checked. Each half is exactly 64 bytes.
             return unsafe { self.vector(rows) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: the feature check precedes the NEON call.
+            return unsafe { self.neon(rows) };
+        }
         self.scalar(rows)
     }
 
@@ -53,6 +58,44 @@ impl Dot {
                 }
             }
             t
+        })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn neon<const N: usize>(&self, rows: &[Row; N]) -> [u128; N] {
+        use std::arch::aarch64::*;
+        // Each mask selects two neighboring weights. Accumulate even and
+        // odd wires separately, with one register per half of the field.
+        let first = vcombine_u64(vdup_n_u64(1), vdup_n_u64(2));
+        let masks = [
+            first,
+            vshlq_n_u64::<2>(first),
+            vshlq_n_u64::<4>(first),
+            vshlq_n_u64::<6>(first),
+        ];
+        let mut sums = [[vdupq_n_u64(0); 2]; N];
+        for (j, w) in self.wires.iter().enumerate() {
+            let bits = rows
+                .each_ref()
+                .map(|row| vdupq_n_u64(row[j / 8] >> (8 * (j % 8))));
+            for (pair, mask) in masks.iter().enumerate() {
+                // SAFETY: each weight array contains eight initialized u64s.
+                // The last pair starts at element 6. Loads may be unaligned.
+                let lo = unsafe { vld1q_u64(w[0].as_ptr().add(2 * pair)) };
+                let hi = unsafe { vld1q_u64(w[1].as_ptr().add(2 * pair)) };
+                for k in 0..N {
+                    let selected = vtstq_u64(bits[k], *mask);
+                    sums[k][0] = veorq_u64(sums[k][0], vandq_u64(lo, selected));
+                    sums[k][1] = veorq_u64(sums[k][1], vandq_u64(hi, selected));
+                }
+            }
+        }
+        sums.map(|[lo, hi]| {
+            let even = vzip1q_u64(lo, hi);
+            let odd = vzip2q_u64(lo, hi);
+            let result = veorq_u64(even, odd);
+            vgetq_lane_u64::<0>(result) as u128 | ((vgetq_lane_u64::<1>(result) as u128) << 64)
         })
     }
 
@@ -250,4 +293,22 @@ fn packed_dot_matches_scalar_masks() {
         std::array::from_fn(|i| (i as u64).wrapping_mul(0xc6176debf4179283).rotate_left(13));
     let terms = [ZERO, [u64::MAX; 25], mixed];
     assert_eq!(dot.apply(&terms), dot.scalar(&terms));
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn neon_dot_matches_scalar_at_wire_boundaries() {
+    if !std::arch::is_aarch64_feature_detected!("neon") {
+        return;
+    }
+    let weights: Vec<_> = (0..1600)
+        .map(|i| ((i + 1) as u128).wrapping_mul(0xcedf2382ba67b82d5e7c60977b693a45))
+        .collect();
+    let dot = Dot::new(&weights);
+    for bit in [0, 1, 6, 7, 8, 15, 16, 31, 32, 62, 63] {
+        let single = [1u64 << bit; 25];
+        let rows = [single, single.map(|w| !w), [0x5555_aaaa_5555_aaaa; 25]];
+        // SAFETY: the CPU feature was checked above.
+        assert_eq!(unsafe { dot.neon(&rows) }, dot.scalar(&rows));
+    }
 }

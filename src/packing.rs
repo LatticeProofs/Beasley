@@ -14,7 +14,10 @@ impl PackingExtension for Binary {
     type Base = Gf2;
     type Ambient = F;
     fn native_pack(&self, f: &F, bits: &[bool]) -> Option<Res<Vec<E>>> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
         if kernel::available() {
             // SAFETY: all required features were checked.
             return Some(Ok(unsafe { kernel::pack(bits) }
@@ -32,7 +35,10 @@ impl PackingExtension for Binary {
         _dual: &[E],
         _transpose: bool,
     ) -> Option<Vec<E>> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
         if kernel::available() {
             let scale = _dual[127].to_u128();
             let tile = |row: &[E]| {
@@ -70,7 +76,10 @@ impl PackingExtension for Binary {
     }
 
     fn native_coefficients(&self, f: &F, row: &[E], dual: &[E]) -> Option<Vec<E>> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
         if kernel::available() {
             assert!(row.len() <= 128);
             let mut cols = [0u128; 128];
