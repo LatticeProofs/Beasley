@@ -27,7 +27,7 @@ def payload(m):
     """Bytes before proofs and framing. The public key excludes the public seeds."""
     poly = 4096 if m <= 6 else 7296  # 512 coefficients at 64 or 114 bits
     c1 = (m + 1) * poly if m <= 6 else (4 if m == 9 else 5) * 3648
-    c2 = 3 * m * poly if m <= 6 else (3 if m == 9 else 4) * 3648
+    c2 = (m + 1) * poly if m <= 6 else (3 if m == 9 else 4) * 3648
     return dict(pk_bytes=c2 + 32, raw_request_bytes=c1 + m * poly,
                 raw_response_bytes=(2 * m + 1) * poly, offline_bytes=c1 + 2 * m * poly)
 

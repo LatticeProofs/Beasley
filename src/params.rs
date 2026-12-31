@@ -50,7 +50,7 @@ pub const WC: usize = match M {
     _ => M,
 };
 pub const M1: usize = if RNS { 2 } else { 1 };
-pub const M2: usize = if RNS { 1 } else { 2 * M };
+pub const M2: usize = 1;
 pub const K1: usize = NC + M1 + WC;
 pub const K2: usize = NC + M2 + WC;
 pub const SUFFIX: usize = (4 * M + 2 * K1) * N;
@@ -76,9 +76,9 @@ impl Role {
         let (words, k, s, n) = match (self, M, ALIGNED) {
             (Self::Client, 5, true) => (3356, 260, 15, 9733),
             (Self::Client, 5, false) => (3635, 264, 15, 9880),
-            (Self::Server, 5, _) => (1122, 169, 12, 6159),
+            (Self::Server, 5, _) => (1050, 169, 12, 6159),
             (Self::Client, 6, true) => (3776, 286, 17, 10837),
-            (Self::Server, 6, _) => (1226, 167, 12, 6086),
+            (Self::Server, 6, _) => (1138, 167, 12, 6086),
             (Self::Client, 9, true) => (7644, 383, 22, 14774),
             (Self::Client, 9, false) => (8012, 384, 22, 14811),
             (Self::Server, 9, _) => (1446, 195, 11, 7044),
