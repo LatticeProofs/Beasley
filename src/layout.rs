@@ -130,9 +130,9 @@ mod tests {
         // The Longfellow layout adds 131 binary packing cells.
         let cells = |role: Role| role.bits().div_ceil(128) + role.pads() + 131;
         let (client, server) = match (params::M, cfg!(feature = "aligned")) {
-            (5, true) => (3356, 1050),
-            (5, false) => (3635, 1050),
-            (6, true) => (3776, 1138),
+            (5, true) => (3332, 1026),
+            (5, false) => (3611, 1026),
+            (6, true) => (3752, 1114),
             (9, true) => (7644, 1446),
             (9, false) => (8012, 1446),
             (11, true) => (9066, 1650),

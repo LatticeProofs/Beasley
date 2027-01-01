@@ -40,14 +40,14 @@ pub const LIMB_BITS: usize = (M * N + EXTRA_WORDS) * B;
 pub const OUT_BITS: usize = LIMBS * LIMB_BITS;
 pub const BLOCKS: usize = OUT_BITS.div_ceil(1088);
 pub const NC: usize = match M {
-    9 => 2,
-    11 => 3,
-    _ => M,
+    5 | 9 => 2,
+    6 | 11 => 3,
+    _ => unreachable!(),
 };
 pub const WC: usize = match M {
-    9 => 5,
-    11 => 6,
-    _ => M,
+    5 | 9 => 5,
+    6 | 11 => 6,
+    _ => unreachable!(),
 };
 pub const M1: usize = if RNS { 2 } else { 1 };
 pub const M2: usize = 1;
@@ -74,11 +74,11 @@ const _: () = assert!(cfg!(feature = "joint-gkr") == ALIGNED);
 impl Role {
     pub(super) fn profile(self) -> (usize, PolygeroConfig) {
         let (words, k, s, n) = match (self, M, ALIGNED) {
-            (Self::Client, 5, true) => (3356, 260, 15, 9733),
-            (Self::Client, 5, false) => (3635, 264, 15, 9880),
-            (Self::Server, 5, _) => (1050, 169, 12, 6159),
-            (Self::Client, 6, true) => (3776, 286, 17, 10837),
-            (Self::Server, 6, _) => (1138, 167, 12, 6086),
+            (Self::Client, 5, true) => (3332, 260, 15, 9733),
+            (Self::Client, 5, false) => (3611, 264, 15, 9880),
+            (Self::Server, 5, _) => (1026, 169, 12, 6159),
+            (Self::Client, 6, true) => (3752, 286, 17, 10837),
+            (Self::Server, 6, _) => (1114, 167, 12, 6086),
             (Self::Client, 9, true) => (7644, 383, 22, 14774),
             (Self::Client, 9, false) => (8012, 384, 22, 14811),
             (Self::Server, 9, _) => (1446, 195, 11, 7044),
