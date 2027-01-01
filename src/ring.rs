@@ -311,6 +311,56 @@ pub fn apply(q: u64, matrix: &[u64], vector: &[u64]) -> Vec<u64> {
     product::<false>(q, matrix, vector)
 }
 
+/// Test whether a `dim x dim` matrix over R_q is invertible in every NTT slot.
+pub fn is_invertible(q: u64, matrix: &[u64], dim: usize) -> bool {
+    assert_eq!(matrix.len(), dim * dim * N);
+    debug_assert!(matrix.iter().all(|&x| x < q));
+    let plan = Plan::for_modulus(q);
+    let mut ntt = matrix.to_vec();
+    for poly in ntt.chunks_exact_mut(N) {
+        match q {
+            GOLD => plan.forward::<GOLD>(poly),
+            Q1 => plan.forward::<Q1>(poly),
+            Q2 => plan.forward::<Q2>(poly),
+            _ => panic!("unsupported ring modulus"),
+        }
+        for v in poly {
+            while *v >= q {
+                *v -= q;
+            }
+        }
+    }
+    let mut a = vec![0u64; dim * dim];
+    for slot in 0..N {
+        for r in 0..dim {
+            for c in 0..dim {
+                a[r * dim + c] = ntt[(r * dim + c) * N + slot];
+            }
+        }
+        for col in 0..dim {
+            let Some(pivot) = (col..dim).find(|&r| a[r * dim + col] != 0) else {
+                return false;
+            };
+            if pivot != col {
+                for c in col..dim {
+                    a.swap(col * dim + c, pivot * dim + c);
+                }
+            }
+            let inv = pow(q, a[col * dim + col], q - 2);
+            for r in col + 1..dim {
+                let f = a[r * dim + col];
+                if f != 0 {
+                    let factor = mul(q, f, inv);
+                    for c in col + 1..dim {
+                        a[r * dim + c] = sub(q, a[r * dim + c], mul(q, factor, a[col * dim + c]));
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +455,30 @@ mod tests {
             let cached = PreparedMatrix::new(q, &a, 3);
             assert_eq!(cached.apply(&b), expected);
             assert_eq!(apply(q, &a, &b), expected);
+        }
+    }
+
+    #[test]
+    fn matrix_invertibility_checks_every_ntt_slot() {
+        for q in [GOLD, Q1, Q2] {
+            // Identity is invertible; duplicate rows are singular.
+            let mut id = vec![0u64; 4 * N];
+            id[0] = 1;
+            id[3 * N] = 1;
+            assert!(is_invertible(q, &id, 2));
+            let mut singular = id.clone();
+            singular[3 * N] = 0;
+            assert!(!is_invertible(q, &singular, 2));
+
+            // A single polynomial with root psi (X - psi) is non-invertible in one slot.
+            let generator = if q == GOLD { 7 } else { 5 };
+            let psi = pow(q, generator, (q - 1) / (2 * N as u64));
+            let mut one_root = vec![0u64; N];
+            one_root[0] = sub(q, 0, psi);
+            one_root[1] = 1;
+            assert!(!is_invertible(q, &one_root, 1));
+            one_root[0] = add(q, one_root[0], 1);
+            assert!(is_invertible(q, &one_root, 1));
         }
     }
 }

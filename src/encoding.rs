@@ -58,6 +58,24 @@ pub fn decode(data: &[u8], q: u64) -> Res<Vec<u64>> {
     Ok(out)
 }
 
+fn draw_uniform(reader: &mut impl XofReader, q: u64, len: usize) -> Vec<u64> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let mut block = [0u8; 136];
+        reader.read(&mut block);
+        for bytes in block.chunks_exact(8) {
+            let v = u64::from_le_bytes(bytes.try_into().unwrap()) >> (64 - B);
+            if v < q {
+                out.push(v);
+                if out.len() == len {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A fresh XOF stream for every role, rank and limb. All seeds have fixed
 /// lengths within a domain. Rejection, rather than reduction, gives uniform words.
 pub fn expand(tag: &[u8], seed: &[u8], i: usize, len: usize) -> Vec<u64> {
@@ -67,21 +85,29 @@ pub fn expand(tag: &[u8], seed: &[u8], i: usize, len: usize) -> Vec<u64> {
     h.update(tag);
     h.update(seed);
     let mut reader = h.finalize_xof();
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        let mut block = [0u8; 136];
-        reader.read(&mut block);
-        for bytes in block.chunks_exact(8) {
-            let v = u64::from_le_bytes(bytes.try_into().unwrap()) >> (64 - B);
-            if v < QS[i] {
-                out.push(v);
-                if out.len() == len {
-                    break;
-                }
-            }
+    draw_uniform(&mut reader, QS[i], len)
+}
+
+/// Sample V_r = [V_top; V_bot] in R_q^(2m x m) with V_bot uniform in GL_m(R_q),
+/// eliminating the knMLWE-to-MLWE fixed-block invertibility loss without fixing
+/// any row across queries.
+fn expand_request_matrix(c1: &[u8], i: usize) -> Vec<u64> {
+    let mut h = Shake256::default();
+    h.update(b"Beasley/v1/");
+    h.update(&[M as u8, i as u8]);
+    h.update(b"Vr");
+    h.update(c1);
+    let mut reader = h.finalize_xof();
+    let q = QS[i];
+    let block = M * M * N;
+    let mut out = draw_uniform(&mut reader, q, block);
+    loop {
+        let bot = draw_uniform(&mut reader, q, block);
+        if ring::is_invertible(q, &bot, M) {
+            out.extend_from_slice(&bot);
+            return out;
         }
     }
-    out
 }
 pub fn residue(q: u64, x: i64) -> u64 {
     if x < 0 {
@@ -121,7 +147,7 @@ impl RequestMatrix {
         assert_eq!(c1.len(), C1);
         Self {
             c1: c1.to_vec(),
-            rows: std::array::from_fn(|i| expand(b"Vr", c1, i, 2 * M * M * N)),
+            rows: std::array::from_fn(|i| expand_request_matrix(c1, i)),
         }
     }
     pub fn transposed(&self, i: usize) -> Vec<u64> {
@@ -141,16 +167,37 @@ impl Role {
             Self::Server => (M2, K2, (2 * M).div_ceil(M2)),
         }
     }
-    /// Fold the public message base into lower rows once, in both algorithms.
+    /// Expand the commitment key in lower-triangular systematic (HNF) form
+    /// A = [I_{n_c} | 0 | A_bar], B = [B_0 | I_M | B_bar], and fold the public
+    /// message base into lower rows once, in both algorithms.
     fn matrix(self, seed: &[u8]) -> Vec<u64> {
         assert_eq!(seed.len(), 32);
         let (rows, k, c) = self.dimensions();
-        let mut mat = expand(
+        let rand = expand(
             if self == Self::Client { b"ck1" } else { b"ck2" },
             seed,
             0,
-            (NC + rows) * k * N,
+            (NC * WC + rows * (NC + WC)) * N,
         );
+        let mut mat = vec![0u64; (NC + rows) * k * N];
+        let mut off = 0;
+        for r in 0..NC {
+            mat[(r * k + r) * N] = 1;
+            let dst = (r * k + NC + rows) * N;
+            mat[dst..dst + WC * N].copy_from_slice(&rand[off..off + WC * N]);
+            off += WC * N;
+        }
+        for r in 0..rows {
+            let row = NC + r;
+            let dst0 = row * k * N;
+            mat[dst0..dst0 + NC * N].copy_from_slice(&rand[off..off + NC * N]);
+            off += NC * N;
+            mat[(row * k + NC + r) * N] = 1;
+            let dst1 = (row * k + NC + rows) * N;
+            mat[dst1..dst1 + WC * N].copy_from_slice(&rand[off..off + WC * N]);
+            off += WC * N;
+        }
+        debug_assert_eq!(off, rand.len());
         for a in &mut mat[NC * k * N..] {
             *a = mul(QS[0], *a, 1 << c);
         }
